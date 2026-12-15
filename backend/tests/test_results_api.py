@@ -120,6 +120,7 @@ def _write_repair(
     approval_state: str,
     application_state: str,
     final_status: str = FINAL_VALIDATION_PASSED,
+    fv_execution: TestExecutionResult | None = None,
 ) -> None:
     candidate = RepairCandidate(
         candidate_id="c1",
@@ -138,10 +139,54 @@ def _write_repair(
         approval_state=approval_state,
         application_state=application_state,
         selected_candidate=candidate,
-        final_validation=FinalValidation(status=final_status),
+        final_validation=FinalValidation(
+            status=final_status,
+            execution_result=fv_execution.model_dump() if fv_execution else None,
+        ),
         reasons=["test reason"],
     )
     ingestion.save_repair(config.WORKSPACE_DIR, result.model_dump_json())
+
+
+def _execution_with(
+    rows: list[tuple[str, str, str]],
+    kinds: dict | None = None,
+    passed: int = 0,
+    failed: int = 0,
+    errors: int = 0,
+    collection_errors: list[dict] | None = None,
+) -> TestExecutionResult:
+    from app.models.execution import CollectionError, TestFileResult
+
+    by_file: dict[str, list[dict]] = {}
+    for file_path, name, status in rows:
+        by_file.setdefault(file_path, []).append(
+            {"test_function": name, "status": status})
+    file_results = [
+        TestFileResult(
+            file_path=fpath,
+            status="failed" if any(
+                r["status"] in ("failed", "error") for r in rs) else "passed",
+            test_functions=rs,
+        )
+        for fpath, rs in sorted(by_file.items())
+    ]
+    return TestExecutionResult(
+        project_id="p",
+        overall_status="failed" if (failed or errors) else "passed",
+        exit_code=1 if (failed or errors) else 0,
+        summary=ExecutionSummary(
+            total_files=len(file_results),
+            total_test_functions=len(rows),
+            passed=passed,
+            failed=failed,
+            errors=errors,
+        ),
+        file_results=file_results,
+        collection_errors=[
+            CollectionError(**ce) for ce in (collection_errors or [])],
+        test_kinds=kinds or {},
+    )
 
 
 def _write_evaluation(project_id: str) -> None:
@@ -258,6 +303,83 @@ class TestResultsEndpoint:
         assert data["repair"]["selected_file_path"] == "src/app.py"
         assert data["repair"]["reasons"] == ["test reason"]
 
+    def test_final_validation_counts_and_classification_take_precedence(self, tmp_path):
+        """Counters come from the effective final-validation run, failures are
+        partitioned by source strength, and tolerated failures stay visible
+        without being counted as passing."""
+        project_id = _register_project(tmp_path)
+        _write_execution(project_id, "failed", passed=1, failed=1, total=2)
+        fv = _execution_with(
+            rows=[
+                ("generated_tests/test_calc.py", "test_scaffold", "failed"),
+                ("generated_tests/test_calc.py", "test_smoke", "failed"),
+                ("generated_tests/test_calc.py", "test_real", "passed"),
+            ],
+            kinds={
+                "test_scaffold": "incomplete_scaffold",
+                "test_smoke": "non_behavioral",
+                "test_real": "behavioral",
+            },
+            passed=1, failed=2,
+        )
+        _write_repair(project_id, "approved", APPLICATION_APPLIED,
+                      fv_execution=fv)
+        data = client.get(f"/api/projects/{project_id}/results").json()
+        counts = data["test_counts"]
+        assert counts["passed"] == 1 and counts["failed"] == 2  # fv, not stale exec
+        assert counts["failed_incomplete_scaffold"] == 1
+        assert counts["failed_non_behavioral"] == 1
+        assert counts["failed_behavioral"] == 0
+        assert data["tolerated_failures"] == ["test_scaffold", "test_smoke"]
+        assert data["overall_verdict"] == "passed"
+        assert any("not counted as passing" in w for w in data["warnings"])
+
+    def test_behavioral_failure_in_final_validation_forces_failed(self, tmp_path):
+        project_id = _register_project(tmp_path)
+        _write_execution(project_id, "failed", passed=1, failed=1, total=2)
+        fv = _execution_with(
+            rows=[("generated_tests/test_calc.py", "test_real", "failed")],
+            kinds={"test_real": "behavioral"},
+            failed=1,
+        )
+        _write_repair(project_id, "approved", APPLICATION_APPLIED,
+                      fv_execution=fv)
+        data = client.get(f"/api/projects/{project_id}/results").json()
+        assert data["overall_verdict"] == "failed"
+        assert "behavioral" in data["reason"]
+        assert data["test_counts"]["failed_behavioral"] == 1
+        assert data["tolerated_failures"] == []
+
+    def test_user_authored_failure_is_never_tolerated(self, tmp_path):
+        project_id = _register_project(tmp_path)
+        _write_execution(project_id, "failed", passed=1, failed=1, total=2)
+        fv = _execution_with(
+            rows=[("generated_tests/user_test_contract.py", "test_user", "failed")],
+            kinds={},
+            failed=1,
+        )
+        _write_repair(project_id, "approved", APPLICATION_APPLIED,
+                      fv_execution=fv)
+        data = client.get(f"/api/projects/{project_id}/results").json()
+        assert data["test_counts"]["user_authored_failed"] == 1
+        assert data["tolerated_failures"] == []
+        assert data["overall_verdict"] == "failed"
+
+    def test_unclassified_failure_counts_as_behavioral(self, tmp_path):
+        project_id = _register_project(tmp_path)
+        _write_execution(project_id, "failed", passed=0, failed=1, total=1)
+        fv = _execution_with(
+            rows=[("generated_tests/test_calc.py", "test_mystery", "error")],
+            kinds={},
+            errors=1,
+        )
+        _write_repair(project_id, "approved", APPLICATION_APPLIED,
+                      fv_execution=fv)
+        data = client.get(f"/api/projects/{project_id}/results").json()
+        assert data["test_counts"]["failed_behavioral"] == 1
+        assert data["tolerated_failures"] == []
+        assert data["overall_verdict"] == "failed"
+
     def test_repair_pending_approval(self, tmp_path):
         project_id = _register_project(tmp_path)
         _write_execution(project_id, "failed", failed=1, total=1)
@@ -308,6 +430,30 @@ class TestResultsEndpoint:
         assert ev["line_coverage_percentage"] == 80.0
         assert ev["mutation_score"] == 60.0
         assert ev["benchmark_median_seconds"] == 0.5
+
+    def test_blocked_mutation_evaluation_section(self, tmp_path):
+        """A blocked mutation component (unclean baseline) surfaces as
+        `blocked` with a null score, never a misleading numeric value."""
+        project_id = _register_project(tmp_path)
+        _write_execution(project_id, "passed", passed=2, total=2)
+        result = EvaluationResult(
+            project_id=project_id,
+            created_at=_ts(),
+            status="blocked",
+            coverage=CoverageResult(status="completed", line_percentage=80.0),
+            mutation=MutationResult(
+                status="blocked",
+                warnings=["Baseline test run is not clean (failing test(s) present); "
+                          "a mutation score would not be meaningful. No mutants were evaluated."],
+            ),
+            benchmark=BenchmarkResult(status="completed", median_seconds=0.5),
+        )
+        ingestion.save_evaluation(config.WORKSPACE_DIR, result.model_dump_json())
+        data = client.get(f"/api/projects/{project_id}/results").json()
+        ev = data["evaluation"]
+        assert ev["status"] == "blocked"
+        assert ev["mutation_status"] == "blocked"
+        assert ev["mutation_score"] is None
 
     def test_read_only_get_does_not_write_artifacts(self, tmp_path):
         project_id = _register_project(tmp_path)

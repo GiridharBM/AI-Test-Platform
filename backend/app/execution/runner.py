@@ -7,16 +7,20 @@ Runs pytest inside an isolated Docker container with:
 - Automatic container cleanup
 """
 
+import hashlib
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.core import config
 from app.models.execution import (
+    CollectionError,
+    ExecutedTestFile,
     ExecutionSummary,
     STATUS_ERROR,
     STATUS_FAILED,
@@ -27,6 +31,7 @@ from app.models.execution import (
     TestFileResult,
     TestFunctionResult,
 )
+from app.services.test_classification import classify_test_files
 
 
 class DockerUnavailable(Exception):
@@ -82,7 +87,7 @@ def _docker_available(retries: int | None = None) -> bool:
 
 
 def _ensure_image(image: str) -> None:
-    """Build the test-runner image if it doesn't exist."""
+    """Ensure the test-runner image exists; build only mutable tags."""
     check = subprocess.run(
         ["docker", "image", "inspect", image],
         capture_output=True,
@@ -90,6 +95,10 @@ def _ensure_image(image: str) -> None:
     )
     if check.returncode == 0:
         return
+    if "@sha256:" in image:
+        raise DockerUnavailable(
+            f"Pinned image is missing: {image}; refusing to build a digest-pinned image."
+        )
     # Resolve dockerfile path relative to project root
     from app.core.config import BACKEND_DIR
     dockerfile = BACKEND_DIR.parent / config.EXECUTION_DOCKERFILE
@@ -166,6 +175,7 @@ def _docker_run(
     exec_args = [
         "docker", "run",
         "--rm",
+        "--pull=never",
         "--name", container_name,
         "--network", "none",
         "--memory", memory_limit,
@@ -236,6 +246,7 @@ def run_sandboxed_command(
     memory_limit: str | None = None,
     cpu_limit: float | None = None,
     image: str | None = None,
+    container_tag: str | None = None,
 ) -> SandboxCommandResult:
     """Run a caller-supplied command inside the shared M6-security sandbox.
 
@@ -278,8 +289,13 @@ def run_sandboxed_command(
             shutil.copytree(source_root, source_dest, symlinks=False)
             _mirror_module_names(source_dest)
 
+        container_name = f"eval_{project_id}"
+        if container_tag:
+            safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(container_tag))[:32]
+            if safe:
+                container_name = f"{container_name}_{safe}"
         returncode, stdout, stderr, duration, timed_out = _docker_run(
-            container_name=f"eval_{project_id}",
+            container_name=container_name,
             test_path=str(test_dest.resolve()),
             source_path=str(source_dest.resolve()) if have_source else None,
             entrypoint=entrypoint[0],
@@ -326,6 +342,69 @@ def _mirror_module_names(src: Path) -> None:
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+
+
+def _hash_test_files(root: Path) -> dict[str, str]:
+    """Hash every Python test file under ``root`` host-side (P6).
+
+    Returns ``{tests_rel_path: sha256}`` in posix relative-path form. Files
+    that cannot be read are omitted entirely: an unreadable file is unbound
+    evidence (fail closed), never hashed from a partial read.
+    """
+    hashes: dict[str, str] = {}
+    if not root.is_dir():
+        return hashes
+    for path in sorted(root.rglob("*.py")):
+        if not path.is_file():
+            continue
+        try:
+            payload = path.read_bytes()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        hashes[rel] = hashlib.sha256(payload).hexdigest()
+    return hashes
+
+
+def _verify_executed_content(
+    pre: dict[str, str], post: dict[str, str],
+) -> tuple[list[ExecutedTestFile], list[str]]:
+    """Bind files whose bytes were identical before and after the run (P6).
+
+    A file that changed, appeared, or vanished between the two host-side
+    hash snapshots is excluded from the binding and reported; the runner
+    never asserts a hash for content it did not observe unchanged across
+    the run.
+    """
+    bound: list[ExecutedTestFile] = []
+    changed: list[str] = []
+    appeared: list[str] = []
+    for rel in sorted(pre):
+        if rel not in post:
+            changed.append(rel)
+        elif pre[rel] != post[rel]:
+            changed.append(rel)
+        else:
+            bound.append(
+                ExecutedTestFile(tests_rel_path=rel, content_sha256=pre[rel])
+            )
+    for rel in sorted(post):
+        if rel not in pre:
+            appeared.append(rel)
+
+    warnings: list[str] = []
+    for label, paths in (
+        ("changed during execution", changed),
+        ("appeared during execution", appeared),
+    ):
+        if paths:
+            shown = ", ".join(paths[:5])
+            more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+            warnings.append(
+                f"{len(paths)} test file(s) {label} and are not content-bound: "
+                f"{shown}{more}"
+            )
+    return bound, warnings
 
 
 def _parse_pytest_output(stdout: str) -> tuple[int, int, int, int, int]:
@@ -408,6 +487,49 @@ def _parse_test_functions(stdout: str) -> dict[str, list[TestFunctionResult]]:
     return results
 
 
+# pytest prints one section per unimportable test module while collecting:
+# "________________ ERROR collecting <file> ________________", followed by a
+# traceback whose final line is the exception ("E   ModuleNotFoundError: ...").
+_COLLECTION_HEADER_RE = re.compile(r"^_+ ERROR collecting (?P<file>.+?) _+$")
+_COLLECTION_E_LINE_RE = re.compile(r"^E\s+(?P<message>.+)$")
+# Short test summary line: "ERROR <file> - <message>".
+_COLLECTION_SUMMARY_RE = re.compile(r"^ERROR (?P<file>\S+)\s+-\s+(?P<message>.+)$")
+
+
+def _parse_collection_errors(stdout: str) -> list[CollectionError]:
+    """Parse pytest collection errors (import/syntax failures) from stdout.
+
+    A collection error aborts the pytest session before any test executes, so
+    this is the only per-file signal available for such runs. Returns one entry
+    per identifiable file; the message comes from the traceback when captured,
+    otherwise from the short test summary line.
+    """
+    summary_messages: dict[str, str] = {}
+    for raw in stdout.splitlines():
+        match = _COLLECTION_SUMMARY_RE.match(raw.rstrip())
+        if match:
+            summary_messages.setdefault(match.group("file"), match.group("message"))
+
+    errors: list[CollectionError] = []
+    current: CollectionError | None = None
+    for raw in stdout.splitlines():
+        line = raw.rstrip()
+        header = _COLLECTION_HEADER_RE.match(line)
+        if header:
+            current = CollectionError(file_path=header.group("file"))
+            errors.append(current)
+            continue
+        if current is not None and current.message == "":
+            e_line = _COLLECTION_E_LINE_RE.match(line)
+            if e_line:
+                current.message = e_line.group("message")
+
+    for error in errors:
+        if error.message == "":
+            error.message = summary_messages.get(error.file_path, "")
+    return errors
+
+
 def execute_tests(
     generated_test_dir: Path,
     project_id: str,
@@ -416,6 +538,7 @@ def execute_tests(
     cpu_limit: float | None = None,
     image: str | None = None,
     source_root: Path | None = None,
+    container_tag: str | None = None,
 ) -> TestExecutionResult:
     """Execute generated tests inside a Docker sandbox.
 
@@ -431,6 +554,10 @@ def execute_tests(
             candidate in an isolated workspace while reusing this single M6
             Docker execution path. Defaults to
             workspace/{project_id}/source.
+        container_tag: Optional suffix appended to the container name
+            (`exec_<project_id>_<tag>`). Parallel validators pass a unique
+            tag per worker so concurrent runs never share (and kill) each
+            other's container. Omitted callers keep the legacy name.
 
     Returns:
         TestExecutionResult with structured execution information.
@@ -473,6 +600,13 @@ def execute_tests(
         test_dest = work_dir / "tests"
         shutil.copytree(generated_test_dir, test_dest)
 
+        # P6: bind the run to the exact bytes the container mounts. The
+        # pre-run snapshot is taken from the same temp directory that is
+        # mounted read-only; the post-run snapshot must match it or the
+        # affected files are excluded from the binding.
+        run_id = uuid.uuid4().hex
+        pre_hashes = _hash_test_files(test_dest)
+
         # Mount a READ-ONLY copy of the project source alongside the tests so
         # improved generated tests (e.g. `from app import add`) can import the
         # scanned code inside the sandbox. The copy lives in the same temp exec
@@ -485,8 +619,13 @@ def execute_tests(
             shutil.copytree(source_root, source_dest, symlinks=False)
             _mirror_module_names(source_dest)
 
+        container_name = f"exec_{project_id}"
+        if container_tag:
+            safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(container_tag))[:32]
+            if safe:
+                container_name = f"{container_name}_{safe}"
         returncode, stdout, stderr, duration, timed_out = _docker_run(
-            container_name=f"exec_{project_id}",
+            container_name=container_name,
             test_path=str(test_dest.resolve()),
             source_path=str(source_dest.resolve()) if have_source else None,
             entrypoint=None,
@@ -497,6 +636,13 @@ def execute_tests(
             image=image,
         )
 
+        # P6: re-hash the same host-side directory after the run. Only files
+        # unchanged across the run are bound to this execution identity.
+        post_hashes = _hash_test_files(test_dest)
+        executed_files, binding_warnings = _verify_executed_content(
+            pre_hashes, post_hashes,
+        )
+
         if timed_out:
             return TestExecutionResult(
                 project_id=project_id,
@@ -505,12 +651,16 @@ def execute_tests(
                 stdout=stdout,
                 stderr=stderr,
                 duration_seconds=duration,
-                warnings=[f"Execution timed out after {timeout}s."],
+                warnings=[f"Execution timed out after {timeout}s."]
+                + binding_warnings,
+                run_id=run_id,
+                executed_files=executed_files,
             )
 
         passed, failed, errors_count, skipped, total = _parse_pytest_output(stdout)
         file_statuses = _parse_file_results(stdout)
         per_test = _parse_test_functions(stdout)
+        collection_errors = _parse_collection_errors(stdout)
 
         file_results = []
         for fpath in sorted(file_statuses.keys()):
@@ -526,6 +676,23 @@ def execute_tests(
             overall = STATUS_PASSED  # pytest exit 5 = no tests collected
         else:
             overall = STATUS_FAILED if failed > 0 else STATUS_ERROR
+
+        # Defensive: a collection error aborts the session before any test
+        # runs, so such a run must never be classified as a pass.
+        if collection_errors and overall == STATUS_PASSED:
+            overall = STATUS_ERROR
+
+        execution_warnings: list[str] = []
+        if collection_errors:
+            execution_warnings.append(
+                f"{len(collection_errors)} test collection error(s) detected; "
+                "pytest aborted during collection and no tests were executed."
+            )
+
+        # Classify test functions by source strength before executing. This is
+        # best-effort metadata: unclassifiable names are simply absent, and
+        # consumers must treat missing names as behavioral (fail closed).
+        test_kinds = classify_test_files(generated_test_dir)
 
         summary = ExecutionSummary(
             total_files=len(file_results),
@@ -545,6 +712,11 @@ def execute_tests(
             duration_seconds=duration,
             summary=summary,
             file_results=file_results,
+            collection_errors=collection_errors,
+            test_kinds=test_kinds,
+            warnings=execution_warnings + binding_warnings,
+            run_id=run_id,
+            executed_files=executed_files,
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

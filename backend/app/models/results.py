@@ -26,7 +26,14 @@ DIGEST_VERDICT_REJECTED = "rejected"
 
 
 class DigestTestCounts(BaseModel):
-    """Aggregate test counters from the execution summary."""
+    """Aggregate test counters from the effective execution summary.
+
+    The classified failure counters partition failing tests by the strength
+    of their own source (see app.services.test_classification). Counters are
+    derived from the effective execution: the repair final-validation run
+    when a repair was applied and recorded one, otherwise the initial
+    execution. Unclassified failures count as behavioral (fail closed).
+    """
 
     total_files: int = 0
     total_test_functions: int = 0
@@ -34,6 +41,11 @@ class DigestTestCounts(BaseModel):
     failed: int = 0
     errors: int = 0
     skipped: int = 0
+    failed_behavioral: int = 0
+    failed_incomplete_scaffold: int = 0
+    failed_non_behavioral: int = 0
+    collection_errors: int = 0
+    user_authored_failed: int = 0
 
 
 class DigestFailingTest(BaseModel):
@@ -134,5 +146,10 @@ class ResultsDigest(BaseModel):
     # Names of .meta artifacts that exist but are unreadable (corrupt). Their
     # derived sections render as null/unavailable — never as passed.
     corrupt_artifacts: list[str] = Field(default_factory=list)
+
+    # Failing tests tolerated at completion: positively classified as
+    # incomplete scaffolds or non-behavioral smoke calls. Always visible,
+    # never counted as passing.
+    tolerated_failures: list[str] = Field(default_factory=list)
 
     warnings: list[str] = Field(default_factory=list)

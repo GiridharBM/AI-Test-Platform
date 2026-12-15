@@ -790,6 +790,30 @@ def test_generate_merges_user_test_files(_workspace, tmp_path):
     assert src.read_text(encoding="utf-8") == "def test_add_returns_sum():\n    assert add(2, 3) == 5\n"
 
 
+def test_generate_existing_coverage_only_uses_merged_suite(_workspace):
+    """Two existing tests for the only target make the planner emit zero new
+    specs. The merged user suite is still executable, so generation must not
+    fail closed; it records the no-new-tests outcome instead."""
+    pid, status = _gen_with_user_tests(_workspace, [
+        ("ops.py", b"def scale(data, payload):\n    return data + payload\n"),
+        ("tests/test_ops.py", (
+            b"from ops import scale\n\n\n"
+            b"def test_scale_contract():\n    assert scale(2, 3) == 6\n\n\n"
+            b"def test_scale_identity():\n    assert scale(1, 2) == 3\n"
+        )),
+    ])
+    assert status == pl.STAGE_SUCCESS
+    plan = json.loads(ingestion.read_test_plan(_workspace, pid))
+    assert plan["specs"] == []
+    gen = json.loads(ingestion.read_test_generation(_workspace, pid))
+    assert gen["files"] == []
+    assert gen["merged_user_files"] == ["user_test_ops.py"]
+    assert any("No new test specifications were generated" in warning for warning in gen["warnings"])
+    copied = ingestion.project_dir(_workspace, pid) / "generated_tests" / "user_test_ops.py"
+    assert copied.is_file()
+    assert "assert scale(1, 2) == 3" in copied.read_text(encoding="utf-8")
+
+
 def test_upload_strips_common_project_dir_prefix(_workspace):
     """Browser folder uploads carry the selected folder name as a path prefix
     (``m11-success-demo/calc.py``). The sandbox import root is /source
@@ -859,10 +883,12 @@ def test_generate_merge_skips_traversal_and_missing(_workspace, tmp_path):
     outside.write_text("x = 1", encoding="utf-8")
     src = ingestion.source_dir(_workspace, pid)
     (src / "ok_test.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
-    names = pl._merge_user_tests(
+    entries = pl._merge_user_tests(
         gen_dir, src,
         ["ok_test.py", "../outside.py", "missing.py", "C:/Windows/win.ini"],
+        pid,
     )
+    names = [entry.merged_name for entry in entries]
     assert names == ["user_ok_test.py"]
     assert (gen_dir / "user_ok_test.py").is_file()
     assert {p.name for p in gen_dir.glob("*.py")} == {"user_ok_test.py"}
@@ -876,10 +902,10 @@ def test_generate_merge_is_idempotent(_workspace, tmp_path):
     gen_dir.mkdir(parents=True, exist_ok=True)
     src = ingestion.source_dir(_workspace, pid)
     (src / "test_calc.py").write_text("def test_a():\n    assert 1 == 1\n", encoding="utf-8")
-    first = pl._merge_user_tests(gen_dir, src, ["test_calc.py"])
-    second = pl._merge_user_tests(gen_dir, src, ["test_calc.py"])
-    assert first == ["user_test_calc.py"]
-    assert second == ["user_test_calc.py"]
+    first = pl._merge_user_tests(gen_dir, src, ["test_calc.py"], pid)
+    second = pl._merge_user_tests(gen_dir, src, ["test_calc.py"], pid)
+    assert [entry.merged_name for entry in first] == ["user_test_calc.py"]
+    assert [entry.merged_name for entry in second] == ["user_test_calc.py"]
     assert not (gen_dir / "user_2_test_calc.py").exists()
 
 
@@ -997,3 +1023,691 @@ def test_live_uploaded_folder_project_executes_user_behavioral_test(_workspace):
     # fails because add() returns a-b), proving `from calc import add`
     # resolved inside the sandbox.
     assert files.get("user_test_calc.py") == "failed"
+# ---------------------------------------------------------------------------
+# Iterative repair loop (multi-defect orchestration)
+# ---------------------------------------------------------------------------
+
+_LOOP_SRC_TWO_BUGS = (
+    "def add(a, b):\n    return a - b\n\n"
+    "def sub(a, b):\n    return a + b\n"
+)
+_LOOP_TESTS = (
+    "from calc import add, sub\n\n"
+    "def test_add_returns_sum():\n    assert add(2, 3) == 5\n\n"
+    "def test_sub_returns_diff():\n    assert sub(5, 3) == 2\n"
+)
+
+
+def _loop_upload(ws, source_text, test_text=_LOOP_TESTS):
+    from app.services import project_ingestion as ingestion
+
+    files = [("calc.py", source_text.encode())]
+    if test_text is not None:
+        files.append(("tests/test_contract.py", test_text.encode()))
+    return ingestion.save_upload(files, ws).project_id
+
+
+def _loop_stdout(results):
+    lines = []
+    tb = []
+    for name, ok, call, exp, actual in results:
+        lines.append(f"user_test_contract.py::{name} {'PASSED' if ok else 'FAILED'}")
+    for name, ok, call, exp, actual in results:
+        if ok:
+            continue
+        tb += ["_" * 30 + f" {name} " + "_" * 30,
+               f"user_test_contract.py:4: in {name}",
+               f"    assert {call} == {exp}",
+               f"E   assert {actual} == {exp}"]
+    return "\n".join(lines + tb)
+
+
+def _loop_returns(source_root):
+    """Map function name -> single-line return statement (stub oracle)."""
+    from pathlib import Path as _P
+
+    returns = {}
+    if source_root is None:
+        return returns
+    calc = _P(source_root) / "calc.py"
+    if not calc.is_file():
+        return returns
+    current = None
+    for line in calc.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("def "):
+            current = stripped[4:].split("(", 1)[0].strip()
+        elif current is not None and stripped.startswith("return "):
+            returns[current] = stripped
+    return returns
+
+
+# (test_name, func, expected_return_line, call, expected, actual_if_fail)
+_LOOP_CASES_TWO_BUGS = [
+    ("test_add_returns_sum", "add", "return a + b", "add(2, 3)", "5", "-1"),
+    ("test_sub_returns_diff", "sub", "return a - b", "sub(5, 3)", "2", "8"),
+]
+
+_LOOP_SRC_ONE_BUG = "def add(a, b):\n    return a - b\n"
+_LOOP_TESTS_ONE_BUG = (
+    "from calc import add\n\n"
+    "def test_add_returns_sum():\n    assert add(2, 3) == 5\n"
+)
+_LOOP_CASES_ONE_BUG = [
+    ("test_add_returns_sum", "add", "return a + b", "add(2, 3)", "5", "-1"),
+]
+
+
+def _loop_fake(monkeypatch, cases=None):
+    from app.models.execution import (
+        ExecutionSummary,
+        TestExecutionResult,
+        TestFileResult,
+    )
+
+    if cases is None:
+        cases = _LOOP_CASES_TWO_BUGS
+
+    def fake(gen_dir, project_id, *args, **kwargs):
+        returns = _loop_returns(kwargs.get("source_root"))
+        results = []
+        for name, func, want, call, exp, actual in cases:
+            ok = returns.get(func, "") == want
+            results.append((name, ok, call, exp, actual))
+        failed = sum(1 for _, ok, *_ in results if not ok)
+        passed = len(results) - failed
+        return TestExecutionResult(
+            project_id=project_id,
+            overall_status="failed" if failed else "passed",
+            exit_code=1 if failed else 0,
+            stdout=_loop_stdout(results),
+            stderr="",
+            summary=ExecutionSummary(
+                total_files=1, total_test_functions=len(results),
+                passed=passed, failed=failed, errors=0),
+            file_results=[TestFileResult(
+                file_path="user_test_contract.py",
+                status="failed" if failed else "passed")],
+        )
+
+    monkeypatch.setattr(pl, "execute_tests", fake)
+    monkeypatch.setattr("app.execution.runner.execute_tests", fake)
+
+
+def _loop_to_approval_gate(monkeypatch, ws, pid):
+    # Improve + retest run REAL (persisted artifacts required downstream);
+    # only the Docker boundary is stubbed via _loop_fake.
+    state = pl.start_pipeline(pid, ws)
+    assert state.current_stage == pl.GATE_RETEST, state.current_stage
+    state = pl.decide_retest(pid, ws)
+    assert state.current_stage == pl.GATE_REPAIR, state.current_stage
+    state = pl.decide_repair(pid, ws)
+    assert state.current_stage == pl.GATE_APPROVAL, state.current_stage
+    return state
+
+
+def _loop_source(ws, pid):
+    from pathlib import Path
+
+    from app.services import project_ingestion as ingestion
+
+    return (Path(ingestion.source_dir(ws, pid)) / "calc.py").read_text(
+        encoding="utf-8")
+
+
+class TestIterativeRepairLoop:
+    def test_two_defects_fixed_in_one_batched_round(
+        self, monkeypatch, _workspace):
+        # Phase 5A: sequential validation no longer stops at the first pass;
+        # both independent passers combine into one re-validated batch.
+        import json as _json
+
+        from app.services import project_ingestion as ingestion
+
+        _loop_fake(monkeypatch)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        rep = _json.loads(ingestion.read_repair(_workspace, pid))
+        assert len(rep.get("selected_batch", [])) == 2
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+        src = _loop_source(_workspace, pid)
+        assert "return a + b" in src and "return a - b" in src
+
+    def test_two_defects_fixed_across_two_rounds_when_limit_one(
+        self, monkeypatch, _workspace):
+        # Preserved multi-round coverage: with a one-candidate attempt window
+        # each round applies exactly one candidate.
+        _loop_fake(monkeypatch)
+        monkeypatch.setattr(config, "REPAIR_MAX_ATTEMPTS", 1)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        state = pl.decide_approve(pid, _workspace)
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+        assert "return a + b" in _loop_source(_workspace, pid)
+        state = pl.decide_skip_retest(pid, _workspace)
+        state = pl.decide_repair(pid, _workspace)
+        assert state.current_stage == pl.GATE_APPROVAL, state.current_stage
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 2
+        assert state.repairs_applied == 2
+        src = _loop_source(_workspace, pid)
+        assert "return a + b" in src and "return a - b" in src
+
+    def test_single_repair_fixing_multiple_failures(self, monkeypatch, _workspace):
+        cases = list(_LOOP_CASES_TWO_BUGS) + [
+            ("test_add_extra", "add", "return a + b", "add(1, 1)", "2", "0"),
+        ]
+        _loop_fake(monkeypatch, cases)
+        src = ("def add(a, b):\n    return a - b\n\n"
+               "def sub(a, b):\n    return a - b\n")
+        tests = ("from calc import add, sub\n\n"
+                 "def test_add_returns_sum():\n    assert add(2, 3) == 5\n\n"
+                 "def test_add_extra():\n    assert add(1, 1) == 2\n\n"
+                 "def test_sub_returns_diff():\n    assert sub(5, 3) == 2\n")
+        pid = _loop_upload(_workspace, src, tests)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+
+    def test_partial_repair_continues_then_blocks(self, monkeypatch, _workspace):
+        cases = list(_LOOP_CASES_TWO_BUGS) + [
+            ("test_is_even", "is_even", "return n % 2 == 0",
+             "is_even(4)", "True", "False"),
+        ]
+        _loop_fake(monkeypatch, cases)
+        src = ("def add(a, b):\n    return a - b\n\n"
+               "def is_even(n):\n    return n % 2 == 1\n")
+        tests = ("from calc import add, is_even\n\n"
+                 "def test_add_returns_sum():\n    assert add(2, 3) == 5\n\n"
+                 "def test_is_even():\n    assert is_even(4) is True\n")
+        pid = _loop_upload(_workspace, src, tests)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        state = pl.decide_approve(pid, _workspace)
+        assert state.current_repair_round == 1
+        state = pl.decide_skip_retest(pid, _workspace)
+        state = pl.decide_repair(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_BLOCKED
+        assert state.all_tests_passed is False
+        assert "return a + b" in _loop_source(_workspace, pid)
+
+    def test_regression_candidate_rejected_not_applied(self, monkeypatch, _workspace):
+        cases = list(_LOOP_CASES_TWO_BUGS) + [
+            ("test_typo_check", "add", "return a - b",
+             "add(1, 1)", "0", "2"),
+        ]
+        _loop_fake(monkeypatch, cases)
+        src = ("def add(a, b):\n    return a - b\n\n"
+               "def sub(a, b):\n    return a - b\n")
+        tests = ("from calc import add, sub\n\n"
+                 "def test_add_returns_sum():\n    assert add(2, 3) == 5\n\n"
+                 "def test_typo_check():\n    assert add(1, 1) == 0\n\n"
+                 "def test_sub_returns_diff():\n    assert sub(5, 3) == 2\n")
+        pid = _loop_upload(_workspace, src, tests)
+        state = pl.start_pipeline(pid, _workspace)
+        assert state.current_stage == pl.GATE_RETEST, state.current_stage
+        state = pl.decide_retest(pid, _workspace)
+        state = pl.decide_repair(pid, _workspace)
+        from app.services import project_ingestion as ingestion
+
+        rep = json.loads(ingestion.read_repair(_workspace, pid))
+        assert rep["status"] == "failed"
+        assert rep["application_state"] == "not_applied"
+        assert any("regression" in (a.get("failure_reason") or "")
+                   for a in rep.get("attempts", []))
+        assert "return a - b" in _loop_source(_workspace, pid)
+        assert state.overall_status == pl.PIPELINE_FAILED
+        assert state.all_tests_passed is False
+
+    def test_approval_pause_resume_and_no_double_apply(
+        self, monkeypatch, _workspace):
+        _loop_fake(monkeypatch)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        assert state.user_decision_required is True
+        assert state.available_actions == ["approve", "reject"]
+        resumed = pl.resume_pipeline(pid, _workspace)
+        assert resumed.current_stage == pl.GATE_APPROVAL
+        state = pl.decide_reject(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_REJECTED
+        assert "return a - b" in _loop_source(_workspace, pid)
+        with pytest.raises(Exception):
+            pl.decide_approve(pid, _workspace)
+
+    def test_no_valid_candidate_blocks_with_reason(
+        self, monkeypatch, _workspace):
+        cases = [
+            ("test_is_even", "is_even", "return n % 2 == 0",
+             "is_even(4)", "True", "False"),
+        ]
+        _loop_fake(monkeypatch, cases)
+        src = "def is_even(n):\n    return n % 2 == 1\n"
+        tests = ("from calc import is_even\n\n"
+                 "def test_is_even():\n    assert is_even(4) is True\n")
+        pid = _loop_upload(_workspace, src, tests)
+        state = pl.start_pipeline(pid, _workspace)
+        assert state.current_stage == pl.GATE_RETEST, state.current_stage
+        state = pl.decide_retest(pid, _workspace)
+        state = pl.decide_repair(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_BLOCKED
+        assert state.all_tests_passed is False
+        assert state.current_repair_round == 0
+
+    def test_iteration_limit_stops_without_claiming_success(
+        self, monkeypatch, _workspace):
+        _loop_fake(monkeypatch)
+        monkeypatch.setattr(config, "AUTO_REPAIR_MAX_ROUNDS", 1)
+        # One candidate per attempt window so a single round cannot fix both.
+        monkeypatch.setattr(config, "REPAIR_MAX_ATTEMPTS", 1)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is False
+        assert state.stopping_reason == "iteration_limit"
+        assert state.current_repair_round == 1
+
+    def test_no_progress_stops_without_new_round(self, _workspace):
+        state = pl.PipelineState(
+            project_id="p", pipeline_id="p",
+            current_repair_round=1, maximum_repair_rounds=3,
+            last_round_remaining_failures=["t1", "t2"])
+        action = pl._route_after_approval(state, ["t1", "t2"])
+        assert action[0] == "complete"
+        assert state.stopping_reason == "no_progress"
+        assert state.all_tests_passed is False
+        assert state.current_repair_round == 2
+
+    def test_infrastructure_failure_never_reports_success(
+        self, monkeypatch, _workspace):
+        from app.models.execution import TestExecutionResult
+
+        def boom(gen_dir, project_id, *a, **k):
+            raise TimeoutError("sandbox hung")
+
+        monkeypatch.setattr(pl, "execute_tests", boom)
+        monkeypatch.setattr("app.execution.runner.execute_tests", boom)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = pl.start_pipeline(pid, _workspace)
+        assert state.overall_status != pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is False
+
+    def test_approval_after_external_change_rejected(
+        self, monkeypatch, _workspace):
+        import json as _json
+
+        _loop_fake(monkeypatch)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        from pathlib import Path
+
+        from app.services import project_ingestion as ingestion
+
+        src = Path(ingestion.source_dir(_workspace, pid)) / "calc.py"
+        src.write_text("def add(a, b):\n    return a + b # touched\n\n"
+                       "def sub(a, b):\n    return a + b\n", encoding="utf-8")
+        state = pl.decide_approve(pid, _workspace)
+        rep = _json.loads(ingestion.read_repair(_workspace, pid))
+        assert rep["approval_state"] == "rejected"
+        assert "touched" in src.read_text(encoding="utf-8")
+
+    def test_route_helper_success_and_empty_evidence(self, _workspace):
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        action = pl._route_after_approval(state, [])
+        assert action[0] == "complete"
+        assert state.all_tests_passed is True
+        state2 = pl.PipelineState(project_id="p", pipeline_id="p")
+        action2 = pl._route_after_approval(state2, None)
+        assert action2[0] == "complete"
+        assert state2.all_tests_passed is False
+        assert state2.stopping_reason == "inconclusive_evidence"
+
+class TestToleratedFailures:
+    def _rp(self, stdout_lines, kinds=None, summary_failed=1,
+            file_path="t.py", test_functions=None):
+        from app.models.execution import (
+            ExecutionSummary, TestExecutionResult, TestFileResult)
+
+        return {
+            "final_validation": {
+                "status": "passed",
+                "execution_result": TestExecutionResult(
+                    project_id="p", overall_status="failed", exit_code=1,
+                    stdout="\n".join(stdout_lines), stderr="",
+                    summary=ExecutionSummary(
+                        total_files=1,
+                        total_test_functions=len(stdout_lines),
+                        passed=0, failed=summary_failed, errors=0),
+                    file_results=[TestFileResult(
+                        file_path=file_path, status="failed",
+                        test_functions=list(test_functions or []))],
+                    test_kinds=kinds or {},
+                ).model_dump(),
+            },
+        }
+
+    def test_unclassified_failure_is_actionable(self):
+        rp = self._rp(["t.py::test_a FAILED"])
+        assert pl._split_final_validation_failures(rp) == (["test_a"], [])
+
+    def test_incomplete_scaffold_is_tolerated(self):
+        rp = self._rp(["t.py::test_a FAILED"],
+                      kinds={"test_a": "incomplete_scaffold"})
+        assert pl._split_final_validation_failures(rp) == ([], ["test_a"])
+
+    def test_non_behavioral_smoke_is_tolerated(self):
+        rp = self._rp(["t.py::test_a FAILED"],
+                      kinds={"test_a": "non_behavioral"})
+        assert pl._split_final_validation_failures(rp) == ([], ["test_a"])
+
+    def test_behavioral_failure_stays_actionable(self):
+        rp = self._rp(["t.py::test_a FAILED"], kinds={"test_a": "behavioral"})
+        assert pl._split_final_validation_failures(rp) == (["test_a"], [])
+
+    def test_parametrized_suffix_falls_back_to_base_kind(self):
+        rp = self._rp(["t.py::test_a[1-2] FAILED"],
+                      kinds={"test_a": "incomplete_scaffold"})
+        assert pl._split_final_validation_failures(rp) == ([], ["test_a[1-2]"])
+
+    def test_mixed_failures_split_behavioral_from_tolerated(self):
+        rp = self._rp(["t.py::test_a FAILED", "t.py::test_b ERROR"],
+                      kinds={"test_a": "incomplete_scaffold",
+                             "test_b": "behavioral"},
+                      summary_failed=2)
+        assert pl._split_final_validation_failures(rp) == (["test_b"], ["test_a"])
+
+    def test_user_test_name_collision_is_never_tolerated(self):
+        from app.models.execution import TestFunctionResult
+
+        rp = self._rp(
+            ["user_test_contract.py::test_add FAILED"],
+            kinds={"test_add": "incomplete_scaffold"},
+            file_path="user_test_contract.py",
+            test_functions=[TestFunctionResult(
+                test_function="test_add", status="failed")],
+        )
+        assert pl._split_final_validation_failures(rp) == (["test_add"], [])
+
+    def test_generated_failure_with_colliding_name_stays_tolerated(self):
+        from app.models.execution import TestFunctionResult
+
+        rp = self._rp(
+            ["test_add.py::test_add FAILED"],
+            kinds={"test_add": "non_behavioral"},
+            file_path="test_add.py",
+            test_functions=[TestFunctionResult(
+                test_function="test_add", status="failed")],
+        )
+        assert pl._split_final_validation_failures(rp) == ([], ["test_add"])
+
+    def test_passing_user_row_does_not_force_actionable(self):
+        from app.models.execution import TestFunctionResult
+
+        rp = self._rp(
+            ["test_add.py::test_add FAILED"],
+            kinds={"test_add": "incomplete_scaffold"},
+            file_path="user_test_contract.py",
+            test_functions=[TestFunctionResult(
+                test_function="test_add", status="passed")],
+        )
+        assert pl._split_final_validation_failures(rp) == ([], ["test_add"])
+
+    def test_unreadable_evidence_is_none(self):
+        assert pl._split_final_validation_failures({}) == (None, [])
+        assert pl._split_final_validation_failures(
+            {"final_validation": {}}) == (None, [])
+
+    def test_actionable_below_limit_opens_another_round(self):
+        state = pl.PipelineState(
+            project_id="p", pipeline_id="p", maximum_repair_rounds=3)
+        action = pl._route_after_approval(state, ["test_a"])
+        assert action == ("stage", "execute")
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+        assert state.last_round_remaining_failures == ["test_a"]
+        assert state.all_tests_passed is False
+
+    def test_tolerated_only_completion_never_claims_success(self):
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        action = pl._route_after_approval(state, [], ["test_a", "test_b"])
+        assert action[0] == "complete"
+        assert state.all_tests_passed is False
+        assert state.stopping_reason == "tolerated_incomplete_tests"
+        assert state.tolerated_test_failures == ["test_a", "test_b"]
+
+    def test_tolerated_visible_while_actionable_round_continues(self):
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        action = pl._route_after_approval(state, ["test_b"], ["test_a"])
+        assert action == ("stage", "execute")
+        assert state.tolerated_test_failures == ["test_a"]
+        assert state.all_tests_passed is False
+
+class TestBatchRepairLoop:
+    def test_two_defects_one_batch_one_round(self, monkeypatch, _workspace):
+        monkeypatch.setattr(config, "REPAIR_MAX_WORKERS", 2)
+        _loop_fake(monkeypatch)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        from app.services import project_ingestion as ingestion
+        import json as _json
+
+        rep = _json.loads(ingestion.read_repair(_workspace, pid))
+        assert len(rep.get("selected_batch", [])) == 2
+        assert {c["candidate_id"] for c in rep["selected_batch"]} == set(
+            a["candidate_id"] for a in rep["attempts"]
+            if a["validation_status"] == "passed"
+            and not a["candidate_id"].startswith("batch:"))
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+        src = _loop_source(_workspace, pid)
+        assert "return a + b" in src and "return a - b" in src
+
+    def test_sequential_default_selects_single_candidate(
+        self, monkeypatch, _workspace):
+        # A single independently passing candidate still uses the historical
+        # single-candidate flow (no batch of one).
+        from app.services import project_ingestion as ingestion
+        import json as _json
+
+        assert config.REPAIR_MAX_WORKERS == 1
+        _loop_fake(monkeypatch, _LOOP_CASES_ONE_BUG)
+        pid = _loop_upload(_workspace, _LOOP_SRC_ONE_BUG, _LOOP_TESTS_ONE_BUG)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        rep = _json.loads(ingestion.read_repair(_workspace, pid))
+        assert rep.get("selected_batch", []) == []
+        assert rep.get("selected_candidate") is not None
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 1
+
+
+# ---------------------------------------------------------------------------
+# Configurable repair-round budget (ATP_AUTO_REPAIR_MAX_ROUNDS)
+# ---------------------------------------------------------------------------
+
+_LOOP_SRC_FOUR_BUGS = (
+    "def add(a, b):\n    return a - b\n\n"
+    "def plus(a, b):\n    return a - b\n\n"
+    "def sub(a, b):\n    return a + b\n\n"
+    "def diff(a, b):\n    return a + b\n"
+)
+_LOOP_TESTS_FOUR_BUGS = (
+    "from calc import add, plus, sub, diff\n\n"
+    "def test_add_returns_sum():\n    assert add(2, 3) == 5\n\n"
+    "def test_plus_returns_sum():\n    assert plus(2, 3) == 5\n\n"
+    "def test_sub_returns_diff():\n    assert sub(5, 3) == 2\n\n"
+    "def test_diff_returns_diff():\n    assert diff(7, 2) == 5\n"
+)
+_LOOP_CASES_FOUR_BUGS = [
+    ("test_add_returns_sum", "add", "return a + b", "add(2, 3)", "5", "-1"),
+    ("test_plus_returns_sum", "plus", "return a + b", "plus(2, 3)", "5", "-1"),
+    ("test_sub_returns_diff", "sub", "return a - b", "sub(5, 3)", "2", "8"),
+    ("test_diff_returns_diff", "diff", "return a - b", "diff(7, 2)", "5", "9"),
+]
+
+
+def _loop_round(monkeypatch, ws, pid):
+    """Advance one full repair round: retest gate -> repair -> approval."""
+    state = pl.decide_skip_retest(pid, ws)
+    assert state.current_stage == pl.GATE_REPAIR, state.current_stage
+    state = pl.decide_repair(pid, ws)
+    assert state.current_stage == pl.GATE_APPROVAL, state.current_stage
+    return pl.decide_approve(pid, ws)
+
+
+def _loop_fixed_count(ws, pid):
+    from app.services import project_ingestion as ingestion
+
+    returns = _loop_returns(str(ingestion.source_dir(ws, pid)))
+    return sum(1 for _, func, want, *_ in _LOOP_CASES_FOUR_BUGS
+               if returns.get(func) == want)
+
+
+class TestConfigurableRepairRounds:
+    def test_four_defects_fixed_with_configured_limit(
+        self, monkeypatch, _workspace):
+        """Four independent defects, all fixed in two batched rounds."""
+        _loop_fake(monkeypatch, _LOOP_CASES_FOUR_BUGS)
+        monkeypatch.setattr(config, "AUTO_REPAIR_MAX_ROUNDS", 7)
+        pid = _loop_upload(_workspace, _LOOP_SRC_FOUR_BUGS, _LOOP_TESTS_FOUR_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        assert state.maximum_repair_rounds == 7
+        state = pl.decide_approve(pid, _workspace)   # round 1: batch of 3
+        state = _loop_round(monkeypatch, _workspace, pid)  # round 2: last defect
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.stopping_reason == ""
+        assert state.current_repair_round == 2
+        assert state.repairs_applied == 2
+        assert _loop_fixed_count(_workspace, pid) == 4
+        hist = state.repair_round_history
+        assert [r.round for r in hist] == [1, 2]
+        # Round 1 validated the whole 3-candidate slice and approved the
+        # largest compatible batch; round 2 fixed the last defect.
+        assert len(hist[0].candidate_ids) == 3
+        assert len(hist[1].candidate_ids) == 1
+        assert sum(len(r.candidate_ids) for r in hist) == 4
+        assert hist[-1].remaining_failures == []
+        assert hist[-1].passed_tests == 4 and hist[-1].failed_tests == 0
+
+    def test_four_defects_single_round_with_configured_attempts(
+        self, monkeypatch, _workspace):
+        """ATP_REPAIR_MAX_ATTEMPTS=4 admits the whole pool in one slice;
+        all four independent defects land in one validated batch."""
+        _loop_fake(monkeypatch, _LOOP_CASES_FOUR_BUGS)
+        monkeypatch.setattr(config, "REPAIR_MAX_ATTEMPTS", 4)
+        pid = _loop_upload(_workspace, _LOOP_SRC_FOUR_BUGS, _LOOP_TESTS_FOUR_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        state = pl.decide_approve(pid, _workspace)
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is True
+        assert state.current_repair_round == 1
+        assert state.repairs_applied == 1
+        assert len(state.repair_round_history[0].candidate_ids) == 4
+        assert _loop_fixed_count(_workspace, pid) == 4
+
+    def test_four_defects_legacy_three_round_budget_stops(
+        self, monkeypatch, _workspace):
+        """With the old cap of 3 (and one-candidate attempts), the fourth
+        defect never gets a round."""
+        _loop_fake(monkeypatch, _LOOP_CASES_FOUR_BUGS)
+        monkeypatch.setattr(config, "AUTO_REPAIR_MAX_ROUNDS", 3)
+        monkeypatch.setattr(config, "REPAIR_MAX_ATTEMPTS", 1)
+        pid = _loop_upload(_workspace, _LOOP_SRC_FOUR_BUGS, _LOOP_TESTS_FOUR_BUGS)
+        state = _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        assert state.maximum_repair_rounds == 3
+        state = pl.decide_approve(pid, _workspace)   # round 1
+        state = _loop_round(monkeypatch, _workspace, pid)  # round 2
+        state = _loop_round(monkeypatch, _workspace, pid)  # round 3
+        assert state.overall_status == pl.PIPELINE_COMPLETED
+        assert state.all_tests_passed is False
+        assert state.stopping_reason == "iteration_limit"
+        assert state.current_repair_round == 3
+        assert len(state.last_round_remaining_failures) == 1
+        assert _loop_fixed_count(_workspace, pid) == 3
+        assert len(state.repair_round_history) == 3
+        assert state.repair_round_history[-1].remaining_failures == \
+            state.last_round_remaining_failures
+
+    def test_configured_rounds_clamped_to_hard_max(
+        self, monkeypatch, _workspace):
+        _loop_fake(monkeypatch)
+        monkeypatch.setattr(config, "AUTO_REPAIR_MAX_ROUNDS", 10_000)
+        pid = _loop_upload(_workspace, _LOOP_SRC_TWO_BUGS)
+        state = pl.start_pipeline(pid, _workspace)
+        assert config.AUTO_REPAIR_MAX_ROUNDS_HARD_MAX == 50
+        assert state.maximum_repair_rounds == 50
+
+    def test_route_history_record_without_artifact(self):
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        action = pl._route_after_approval(state, ["t1"])
+        assert action == ("stage", "execute")
+        rec = state.repair_round_history[0]
+        assert rec.round == 1
+        assert rec.candidate_ids == []
+        assert rec.candidate_attempts == 0
+        assert rec.remaining_failures == ["t1"]
+
+    def test_route_history_record_captures_artifact(self):
+        rp = {
+            "selected_candidate": {"candidate_id": "c1", "file_path": "calc.py"},
+            "attempts": [{"candidate_id": "c1", "validation_status": "passed"}],
+            "final_validation": {
+                "execution_result": {"summary": {"passed": 3, "failed": 1}},
+            },
+        }
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        pl._route_after_approval(state, ["t1"], [], repair_artifact=rp)
+        rec = state.repair_round_history[0]
+        assert rec.candidate_ids == ["c1"]
+        assert rec.source_files == ["calc.py"]
+        assert rec.candidate_attempts == 1
+        assert rec.passed_tests == 3 and rec.failed_tests == 1
+
+    def test_route_history_record_batch_members_once(self):
+        rp = {
+            "selected_candidate": {"candidate_id": "c1", "file_path": "a.py"},
+            "selected_batch": [
+                {"candidate_id": "c1", "file_path": "a.py"},
+                {"candidate_id": "c2", "file_path": "b.py"},
+            ],
+            "attempts": [{"candidate_id": "c1"}, {"candidate_id": "c2"}],
+        }
+        state = pl.PipelineState(project_id="p", pipeline_id="p")
+        pl._route_after_approval(state, ["t1"], [], repair_artifact=rp)
+        rec = state.repair_round_history[0]
+        assert rec.candidate_ids == ["c1", "c2"]
+        assert rec.source_files == ["a.py", "b.py"]
+
+    def test_round_history_persists_across_reload(self, monkeypatch, _workspace):
+        from app.services import project_ingestion as ingestion
+
+        _loop_fake(monkeypatch, _LOOP_CASES_FOUR_BUGS)
+        pid = _loop_upload(_workspace, _LOOP_SRC_FOUR_BUGS, _LOOP_TESTS_FOUR_BUGS)
+        _loop_to_approval_gate(monkeypatch, _workspace, pid)
+        pl.decide_approve(pid, _workspace)
+        reloaded = pl.PipelineState.model_validate_json(
+            ingestion.read_pipeline(_workspace, pid))
+        hist = reloaded.repair_round_history
+        assert [r.round for r in hist] == [1]
+        rec = hist[0]
+        # Round 1 validates the whole 3-candidate slice and approves the batch.
+        assert len(rec.candidate_ids) == 3
+        assert len(rec.source_files) == 1 and "calc.py" in rec.source_files[0]
+        assert rec.candidate_attempts >= 1
+        assert len(rec.remaining_failures) == 1
+        assert rec.passed_tests == 3
+        assert rec.failed_tests == 1

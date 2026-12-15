@@ -56,6 +56,13 @@ export interface PipelineState {
   stage_history: StageRecord[]
   current_improvement_round: number
   maximum_improvement_rounds: number
+  current_repair_round?: number
+  maximum_repair_rounds?: number
+  repairs_applied?: number
+  stopping_reason?: string
+  all_tests_passed?: boolean
+  last_round_remaining_failures?: string[]
+  tolerated_test_failures?: string[]
   user_decision_required: boolean
   available_actions: PipelineActionName[]
   error: string
@@ -332,6 +339,11 @@ export interface ExecutionSummary {
   skipped: number
 }
 
+export interface CollectionError {
+  file_path: string
+  message: string
+}
+
 export interface TestExecutionResult {
   schema_version: number
   project_id: string
@@ -342,6 +354,7 @@ export interface TestExecutionResult {
   duration_seconds: number
   summary: ExecutionSummary
   file_results: TestFileResult[]
+  collection_errors?: CollectionError[]
   warnings: string[]
 }
 
@@ -627,6 +640,18 @@ export interface FinalValidation {
   reason: string
 }
 
+export interface RepairTarget {
+  qualified_name: string
+  file_path: string
+  line_start: number
+  line_end: number
+  test_functions: string[]
+  categories: string[]
+  confidence: number
+  evidence: string[]
+  depends_on: string[]
+}
+
 export interface RepairResult {
   schema_version: number
   project_id: string
@@ -634,11 +659,13 @@ export interface RepairResult {
   retest_diagnosis_id: string
   attempts: RepairAttempt[]
   selected_candidate: RepairCandidate | null
+  selected_batch?: RepairCandidate[]
   approval_state: 'pending' | 'approved' | 'rejected'
   application_state: 'not_applied' | 'applied'
   final_validation: FinalValidation
   baseline_statuses: Record<string, string>
   target_test_functions: string[]
+  targets?: RepairTarget[]
   warnings: string[]
   reasons: string[]
   created_at: string
@@ -692,6 +719,11 @@ export interface DigestTestCounts {
   failed: number
   errors: number
   skipped: number
+  failed_behavioral?: number
+  failed_incomplete_scaffold?: number
+  failed_non_behavioral?: number
+  collection_errors?: number
+  user_authored_failed?: number
 }
 
 export interface DigestFailingTest {
@@ -751,5 +783,6 @@ export interface ResultsDigest {
   retest_status: string | null
   repair: DigestRepairState | null
   evaluation: DigestEvaluationState | null
+  tolerated_failures?: string[]
   warnings: string[]
 }

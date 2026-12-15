@@ -1,5 +1,5 @@
 import { apiErrorMessage } from '../api/client'
-import { actionLabel, isTerminalErrorStatus, overallStatusLabel } from '../api/labels'
+import { STAGE_LABELS, actionLabel, isTerminalErrorStatus, overallStatusLabel } from '../api/labels'
 import type { PipelineState } from '../api/types'
 import { usePipelineAction } from '../hooks/usePipeline'
 
@@ -19,32 +19,49 @@ export function ErrorPanel({ projectId, state }: ErrorPanelProps) {
 
   const heading = overallStatusLabel(state.overall_status)
   const canResume = RESUMABLE_STATUSES.includes(state.overall_status)
+  const failedRecord = [...state.stage_history]
+    .reverse()
+    .find((record) => ['failed', 'blocked', 'unavailable'].includes(record.status))
+  const failedStageLabel =
+    failedRecord !== undefined
+      ? (STAGE_LABELS[failedRecord.stage] ?? failedRecord.stage)
+      : null
 
   return (
-    <div className="rounded-lg border border-red-800/60 bg-red-950/30 p-4">
+    <div className="rounded-lg border border-red-200 bg-red-50 p-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-semibold text-red-300">{heading}</h3>
+        <h3 className="text-sm font-semibold text-red-800">{heading}</h3>
         <span
           role="status"
-          className="rounded border border-red-600/40 bg-red-900/30 px-2 py-0.5 font-mono text-xs text-red-400"
+          className="rounded border border-red-200 bg-white px-2 py-0.5 font-mono text-xs text-red-700"
         >
           ({state.overall_status})
         </span>
       </div>
 
+      {failedRecord !== undefined && failedStageLabel !== null && (
+        <div className="mt-3 rounded-md border border-red-200 bg-white p-3">
+          <p className="text-sm font-medium text-red-800">
+            Failed stage: {failedStageLabel}
+          </p>
+          {failedRecord.reason !== '' && failedRecord.reason !== state.reason && (
+            <p className="mt-0.5 text-sm text-slate-700">{failedRecord.reason}</p>
+          )}
+        </div>
+      )}
       {state.reason !== '' && (
-        <p className="mt-2 text-sm text-red-200/90">{state.reason}</p>
+        <p className="mt-2 text-sm text-red-800/90">{state.reason}</p>
       )}
 
       {state.error !== '' && (
-        <div className="mt-3 rounded-md border border-red-600/40 bg-red-900/30 p-3">
-          <p className="text-sm font-medium text-red-300">Fatal error</p>
-          <p className="mt-0.5 text-sm text-red-200/90">{state.error}</p>
+        <div className="mt-3 rounded-md border border-red-200 bg-white p-3">
+          <p className="text-sm font-medium text-red-800">Fatal error</p>
+          <p className="mt-0.5 text-sm text-red-700">{state.error}</p>
         </div>
       )}
 
       {state.warnings.length > 0 && (
-        <ul className="mt-3 list-inside list-disc space-y-0.5 text-sm text-amber-200/90">
+        <ul className="mt-3 list-inside list-disc space-y-0.5 text-sm text-amber-800">
           {state.warnings.map((warning, index) => (
             <li key={index}>{warning}</li>
           ))}
@@ -63,12 +80,12 @@ export function ErrorPanel({ projectId, state }: ErrorPanelProps) {
             {actionLabel('resume')}
           </button>
           {resume.isPending && (
-            <span role="status" className="self-center text-xs text-slate-300">
+            <span role="status" className="self-center text-xs text-slate-600">
               Working…
             </span>
           )}
           {resume.isError && resume.error !== null && (
-            <p role="alert" className="text-sm text-red-300">
+            <p role="alert" className="text-sm text-red-700">
               Resume failed: {apiErrorMessage(resume.error)}
             </p>
           )}

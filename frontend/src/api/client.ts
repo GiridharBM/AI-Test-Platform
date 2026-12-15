@@ -55,7 +55,10 @@ export interface BlobResult {
 export async function getBlob(path: string): Promise<BlobResult> {
   let res: Response
   try {
-    res = await fetch(path, { headers: { Accept: 'application/zip' } })
+    res = await fetch(path, {
+      cache: 'no-store',
+      headers: { Accept: 'application/zip' },
+    })
   } catch (err) {
     throw new ApiError(
       err instanceof Error ? err.message : 'Network error',
@@ -90,7 +93,9 @@ function filenameFromContentDisposition(value: string | null): string | null {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response
   try {
-    res = await fetch(path, init)
+    // Pipeline state is live data and the dev server/proxy can otherwise
+    // reuse a stale cached response across backend restarts.
+    res = await fetch(path, { cache: 'no-store', ...init })
   } catch (err) {
     throw new ApiError(
       err instanceof Error ? err.message : 'Network error',

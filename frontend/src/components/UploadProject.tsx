@@ -69,20 +69,44 @@ export function UploadProject({ onUploaded }: UploadProjectProps) {
 
   return (
     <form
-      className="rounded-lg border border-slate-800 bg-slate-900 p-4"
+      className="rounded-2xl border border-dashed border-linestrong bg-gradient-to-br from-paper/80 to-field p-4 shadow-inner sm:p-5"
       aria-busy={uploading}
       onSubmit={(event) => {
         event.preventDefault()
         void handleUpload()
       }}
     >
-      <label htmlFor="project-files" className="block text-sm font-medium">
-        Project folder
-      </label>
-      <p className="mt-0.5 text-xs text-slate-400">
-        Select the project folder or its files. Relative paths are preserved.
-      </p>
-      <div className="mt-3 flex flex-wrap items-center gap-3">
+      <div className="flex items-start gap-3">
+        <span
+          aria-hidden="true"
+          className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-teal-600 to-sky-600 text-white shadow-sm"
+        >
+          <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5">
+            <path
+              d="M12 16V5m0 0-3.5 3.5M12 5l3.5 3.5M5 15.5v1A2.5 2.5 0 0 0 7.5 19h9a2.5 2.5 0 0 0 2.5-2.5v-1"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <div className="min-w-0">
+          <label
+            htmlFor="project-files"
+            className="block text-sm font-semibold text-ink"
+          >
+            Project folder
+          </label>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
+            Select the project folder or its files. Relative paths are
+            preserved. Analysis runs locally; nothing is sent to external
+            services.
+          </p>
+        </div>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
         <input
           id="project-files"
           ref={inputRef}
@@ -90,24 +114,29 @@ export function UploadProject({ onUploaded }: UploadProjectProps) {
           multiple
           disabled={uploading}
           onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
-          className="block max-w-full text-sm"
+          className="block max-w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-paper file:px-3 file:py-2 file:text-xs file:font-medium file:text-ink file:shadow-sm hover:file:bg-line/60"
         />
         <button
           type="submit"
           disabled={uploading || files.length === 0}
           aria-busy={uploading}
-          className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+          className="btn-primary px-4 py-2 text-xs"
         >
           {uploading ? 'Uploading…' : 'Upload'}
         </button>
       </div>
+
       {files.length > 0 && !uploading && (
-        <p className="mt-2 text-sm text-slate-300">
+        <p className="mt-3 flex items-center gap-2 text-xs text-slate-600">
+          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-teal-500" />
           {files.length} file{files.length === 1 ? '' : 's'} selected
         </p>
       )}
       {error !== null && (
-        <p role="alert" className="mt-2 text-sm text-red-400">
+        <p
+          role="alert"
+          className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+        >
           {error}
         </p>
       )}

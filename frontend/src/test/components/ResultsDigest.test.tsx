@@ -76,6 +76,44 @@ describe('ResultsDigest', () => {
     expect(screen.getByText('Final validation:')).toBeDefined()
   })
 
+  it('renders classified failure counts and tolerated failures', async () => {
+    server.use(
+      http.get('/api/projects/classified_digest/results', () =>
+        HttpResponse.json(
+          resultsDigestFixture({
+            project_id: 'classified_digest',
+            overall_verdict: 'passed',
+            reason: 'Source repair applied and final validation passed.',
+            execution_status: 'failed',
+            test_counts: {
+              total_files: 1,
+              total_test_functions: 4,
+              passed: 2,
+              failed: 2,
+              errors: 0,
+              skipped: 0,
+              failed_behavioral: 0,
+              failed_incomplete_scaffold: 1,
+              failed_non_behavioral: 1,
+              collection_errors: 0,
+              user_authored_failed: 0,
+            },
+            tolerated_failures: ['test_add_basic', 'test_is_even_basic'],
+          }),
+        ),
+      ),
+    )
+    renderDigest('classified_digest')
+    expect(await screen.findByText('Passed')).toBeDefined()
+    expect(screen.getByText('Failed (behavioral):')).toBeDefined()
+    expect(screen.getByText('Failed (incomplete scaffolds):')).toBeDefined()
+    expect(
+      screen.getByText('Tolerated failures (not counted as passing)'),
+    ).toBeDefined()
+    expect(screen.getByText('test_add_basic')).toBeDefined()
+    expect(screen.getByText('test_is_even_basic')).toBeDefined()
+  })
+
   it('renders empty-state sections for a project with no execution', async () => {
     renderDigest('r_partial')
     expect(await screen.findByText('No execution yet')).toBeDefined()

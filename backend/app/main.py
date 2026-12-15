@@ -1,7 +1,9 @@
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Response
+from fastapi.responses import FileResponse
 
 from app.api.projects import router as projects_router
 from app.core.logging import configure_logging
@@ -12,7 +14,22 @@ configure_logging()
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AI Test Platform")
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    # M17-B: register the explicitly configured inference provider, if any.
+    # No-op while ATP_LLM_ENABLED is false (default). Never breaks boot and
+    # never wires pipeline stages: stage flags stay off until M17-C.
+    try:
+        from app.inference.registration import maybe_register_configured_provider
+
+        maybe_register_configured_provider()
+    except Exception:
+        logger.exception("inference startup registration failed")
+    yield
+
+
+app = FastAPI(title="AI Test Platform", lifespan=_lifespan)
 
 app.include_router(projects_router)
 

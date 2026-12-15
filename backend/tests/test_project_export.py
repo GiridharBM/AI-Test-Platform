@@ -129,6 +129,7 @@ def test_manifest_contents_correct(client, tmp_path):
     assert set(manifest.keys()) == {
         "project_id", "origin", "exported_at_utc",
         "pipeline_overall_status", "repair_application_state",
+        "all_tests_passed", "stopping_reason",
     }
 
 
@@ -141,6 +142,50 @@ def test_manifest_defaults_to_not_applied_without_repair(client, tmp_path):
     import json
     manifest = json.loads(zf.read("PROJECT_EXPORT.json").decode("utf-8"))
     assert manifest["repair_application_state"] == "not_applied"
+
+
+def test_manifest_marks_unresolved_failures(client, tmp_path):
+    """Export of a completed-with-remaining-failures pipeline must say so."""
+    from app.models.pipeline import PipelineState
+
+    ws = tmp_path / "workspace"
+    pid = _write_project(ws, "partial_proj", repair_state="applied")
+    pipe_path = ws / pid / ".meta" / "pipeline.json"
+    pipe = PipelineState.model_validate_json(pipe_path.read_text(
+        encoding="utf-8"))
+    pipe = pipe.model_copy(update={
+        "all_tests_passed": False,
+        "stopping_reason": "iteration_limit",
+    })
+    pipe_path.write_text(pipe.model_dump_json(), encoding="utf-8")
+    res = _export(client, pid)
+    assert res.status_code == 200
+    zf = zipfile.ZipFile(io.BytesIO(res.content))
+    import json
+    manifest = json.loads(zf.read("PROJECT_EXPORT.json").decode("utf-8"))
+    assert manifest["all_tests_passed"] is False
+    assert manifest["stopping_reason"] == "iteration_limit"
+
+
+def test_manifest_marks_full_success(client, tmp_path):
+    from app.models.pipeline import PipelineState
+
+    ws = tmp_path / "workspace"
+    pid = _write_project(ws, "full_proj", repair_state="applied")
+    pipe_path = ws / pid / ".meta" / "pipeline.json"
+    pipe = PipelineState.model_validate_json(pipe_path.read_text(
+        encoding="utf-8"))
+    pipe = pipe.model_copy(update={
+        "all_tests_passed": True,
+        "stopping_reason": "",
+    })
+    pipe_path.write_text(pipe.model_dump_json(), encoding="utf-8")
+    res = _export(client, pid)
+    assert res.status_code == 200
+    zf = zipfile.ZipFile(io.BytesIO(res.content))
+    import json
+    manifest = json.loads(zf.read("PROJECT_EXPORT.json").decode("utf-8"))
+    assert manifest["all_tests_passed"] is True
 
 
 @pytest.mark.parametrize(

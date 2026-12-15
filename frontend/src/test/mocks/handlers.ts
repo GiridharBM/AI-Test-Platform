@@ -76,6 +76,7 @@ function pipelineFixture(
     error: '',
     reason: '',
     warnings: [],
+    tolerated_test_failures: [],
     created_at: '2026-01-01T09:00:00Z',
     updated_at: '2026-01-01T09:13:00Z',
   }
@@ -225,6 +226,11 @@ function resultsDigestFixture(
       failed: 1,
       errors: 1,
       skipped: 0,
+      failed_behavioral: 1,
+      failed_incomplete_scaffold: 0,
+      failed_non_behavioral: 0,
+      collection_errors: 0,
+      user_authored_failed: 0,
     },
     diagnosis_status: 'failures_diagnosed',
     failing_tests: [
@@ -268,6 +274,7 @@ function resultsDigestFixture(
       benchmark_status: 'completed',
       benchmark_median_seconds: 1.15,
     },
+    tolerated_failures: [],
     warnings: [],
     ...overrides,
   }

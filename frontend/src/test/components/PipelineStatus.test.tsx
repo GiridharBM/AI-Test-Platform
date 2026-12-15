@@ -25,6 +25,20 @@ describe('PipelineStatus', () => {
     expect(screen.getByText('Improvement round 3 of 3')).toBeDefined()
   })
 
+  it('renders the repair round when present', () => {
+    const state = pipelineFixture('running', {
+      current_repair_round: 2,
+      maximum_repair_rounds: 3,
+    })
+    render(<PipelineStatus state={state} />)
+    expect(screen.getByText('Repair round 2 of 3')).toBeDefined()
+  })
+
+  it('omits the repair round for legacy states without round fields', () => {
+    renderStatus('running')
+    expect(screen.queryByText(/Repair round/)).toBeNull()
+  })
+
   it('reports a required user decision without rendering action buttons', () => {
     renderStatus('waiting_for_user')
     expect(
@@ -60,5 +74,26 @@ describe('PipelineStatus', () => {
     renderStatus('running')
     expect(screen.queryByText('Reason')).toBeNull()
     expect(screen.queryByText('Warnings')).toBeNull()
+  })
+
+  it('lists tolerated failing tests without calling them passing', () => {
+    const state = pipelineFixture('completed', {
+      all_tests_passed: false,
+      stopping_reason: 'tolerated_incomplete_tests',
+      tolerated_test_failures: ['test_add_basic', 'test_is_even_basic'],
+    })
+    render(<PipelineStatus state={state} />)
+    expect(
+      screen.getByText('Tolerated failing tests (not counted as passing)'),
+    ).toBeDefined()
+    expect(screen.getByText('test_add_basic')).toBeDefined()
+    expect(screen.getByText('test_is_even_basic')).toBeDefined()
+  })
+
+  it('omits the tolerated list when no failures were tolerated', () => {
+    renderStatus('completed')
+    expect(
+      screen.queryByText(/Tolerated failing tests/),
+    ).toBeNull()
   })
 })

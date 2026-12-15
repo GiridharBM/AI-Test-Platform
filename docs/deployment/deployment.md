@@ -7,27 +7,28 @@ Compose stack. The production topology is:
 
 ```
 Browser
-   ↓  (http://<host>:8080)
+   ↓  (http://localhost:5173)          ↓  (http://localhost:8000, direct API/docs)
 ┌────────────┐   ┌──────────────┐   ┌──────────────┐   ┌───────────────────┐
 │ frontend   │   │ backend      │   │ Docker       │   │ testrunner        │
 │ nginx/SPA  ├──►│ FastAPI      ├──►│ socket       ├──►│ containers        │
 │ 80         │   │ 8000         │   │ /var/run/    │   │ (dynamic, sandbox)│
 └────────────┘   └──────────────┘   └──────────────┘   └───────────────────┘
-   /api/* → backend      workspace bind (identical path)
-   /health → backend     /var/lib/ai-test-platform/workspace
+   /api/* → backend:8000    workspace bind (see below)
+   /health → backend        host folder ↔ daemon-resolvable container path
    /ready → backend
 ```
 
-Only the **frontend** is host-published. The backend listens on
-`0.0.0.0:8000` inside the compose network but its port is **never** published
-to the host.
+Both services are host-published: **frontend on 5173** (nginx/SPA; `/api`,
+`/health`, `/ready` are proxied to `backend:8000` over the compose network)
+and **backend on 8000** (direct API + `/docs`). The frontend never assumes
+`localhost` for the backend — the proxy targets the compose service name.
 
 ## Prerequisites
 
-- **Linux host (primary target)** with Docker Engine + Compose v2. Linux is
-  the designated target; the identical-path workspace bind works natively.
-- **Docker Desktop (macOS / Windows / WSL2)** also runs all Linux containers;
-  see [Windows limitations](#windows-docker-desktop-limitations) below.
+- **Linux host** with Docker Engine + Compose v2, **or Windows with Docker
+  Desktop** (Linux containers). Windows is supported via the Docker Desktop
+  path scheme described under [Windows Docker Desktop](#windows-docker-desktop);
+  Linux remains the reference setup.
 - Docker daemon reachable and healthy (`docker info` succeeds).
 - Enough host space for images and the workspace.
 
@@ -59,55 +60,75 @@ backend*. Practical consequences:
 - Anyone able to reach the backend API can trigger container execution on the
   host daemon (the testrunner sandbox itself stays `--network none`,
   `--read-only`, tmpfs, resource-limited, non-root).
-- Do **not** deploy this stack on an untrusted/shared host, and do **not**
-  publish the backend port.
+- Do **not** deploy this stack on an untrusted/shared host. Both services
+  publish host ports by default (5173/8000), so the API is reachable from the
+  host's network; bind the published ports to loopback or firewall them when
+  that is not wanted.
 - A future hardened deployment (rootless/remote-TLS Docker, external runtime)
   belongs to M16-D; it is explicitly out of scope for this milestone.
 
 ## Host workspace requirement
 
-Create the host workspace (paths are the documented default):
+The workspace bind has two sides, configured in `.env` (see `.env.example`):
+
+| Variable | Meaning |
+|---|---|
+| `ATP_WORKSPACE_HOST_PATH` | Folder on the HOST machine (bind source) |
+| `ATP_WORKSPACE_CONTAINER_PATH` | Where it appears inside the backend container (bind target; also exported as `ATP_WORKSPACE_DIR`/`TMPDIR`) |
+
+**The container path must be resolvable by the host Docker daemon**, because
+the backend creates temporary directories under it
+(`TMPDIR=<container path>/.tmp`) and later passes their absolute paths as
+bind-mount sources to the daemon when launching testrunner containers.
+
+### Linux: identical path (default)
 
 ```bash
 sudo mkdir -p /var/lib/ai-test-platform/workspace
 ```
 
-### Identical host/container workspace path
+With defaults unset, compose binds
+`/var/lib/ai-test-platform/workspace` to the identical container path — the
+host daemon resolves the nested `-v` sources natively. A **named Docker
+volume cannot satisfy this requirement** — use the bind mount.
 
-The workspace **must** be a bind mount at the **same absolute path** on the
-host and inside the backend container:
+### Windows (Docker Desktop): daemon-view path
 
-```yaml
-volumes:
-  - /var/lib/ai-test-platform/workspace:/var/lib/ai-test-platform/workspace
+Docker Desktop shows host drive `D:` to the daemon as
+`/run/desktop/mnt/host/d/…`. Point the bind at the repo workspace and use
+that daemon view as the container path (already set in this repo's `.env`;
+note the machine-specific absolute path):
+
+```
+ATP_WORKSPACE_HOST_PATH='D:\Projects\AI Test Platform\backend\workspace'
+ATP_WORKSPACE_CONTAINER_PATH=/run/desktop/mnt/host/d/Projects/AI Test Platform/backend/workspace
 ```
 
-The backend creates temporary directories under the workspace
-(`TMPDIR=/var/lib/ai-test-platform/workspace/.tmp`) that are later passed as
-**absolute bind-mount paths to the host Docker daemon** (the `exec_*`/`eval_*`
-mounts used by the sandbox runner). If host and container paths differed, the
-host daemon could not resolve those mounts and execution would fail. A **named
-Docker volume cannot satisfy this identity requirement** — use the bind mount.
+The container path is not an arbitrary alias: the daemon must be able to
+resolve it for the nested testrunner binds, and the forward slashes above are
+required (the value is a Linux path *inside* the VM). With this scheme,
+uploads and artifacts live on the Windows filesystem and survive container
+recreation.
 
-The backend container entrypoint creates `/var/lib/ai-test-platform/workspace`
-and `…/.tmp` and chowns them to the app user (UID 1000) on startup, so the
-bind need not exist beforehand, but creating it operationally documents intent.
+The backend container entrypoint creates the workspace + `.tmp` and chowns
+them to the app user (UID 1000) on startup, so the bind need not exist
+beforehand, but creating it operationally documents intent.
 
 ## Docker GID setup
 
 The backend application runs **non-root** (UID 1000). To let it use the
-mounted Docker socket, Compose adds the *host* Docker group's numeric GID as a
-supplementary group. Docker Compose substitutes it from
-`ATP_DOCKER_GID` (default `999`). On the **Docker host**, obtain the GID with
-either:
+mounted Docker socket, Compose adds the *socket group's* numeric GID as a
+supplementary group, substituted from `ATP_DOCKER_GID` (compose default `0`).
+
+- **Docker Desktop (Windows/macOS):** the socket in the VM is `root:root 0660`
+  → set `ATP_DOCKER_GID=0` (already the default; this repo's `.env` sets it).
+- **Linux host:** obtain the real GID and set it in `.env`:
 
 ```bash
 getent group docker | cut -d: -f3
 # or
 stat -c '%g' /var/run/docker.sock
 ```
-
-Then, in the file `.env` (not committed; see `.env.example`):
 
 ```
 ATP_DOCKER_GID=<your-host-gid>
@@ -124,16 +145,21 @@ the container deployment:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ATP_FRONTEND_PORT` | `8080` | Host-facing nginx/SPA port |
-| `ATP_DOCKER_GID` | `999` | Host Docker group GID (see above) |
-| `ATP_WORKSPACE_DIR` | `/var/lib/ai-test-platform/workspace` | Backend workspace (must match compose bind) |
-| `ATP_BACKEND_HOST` | `0.0.0.0` | Internal-only bind inside compose network |
-| `ATP_BACKEND_PORT` | `8000` | Internal backend port |
+| `ATP_WORKSPACE_HOST_PATH` | `/var/lib/ai-test-platform/workspace` | Workspace bind source on the host |
+| `ATP_WORKSPACE_CONTAINER_PATH` | `/var/lib/ai-test-platform/workspace` | Daemon-resolvable container path (see above) |
+| `ATP_DOCKER_GID` | `0` | Socket group GID (`0` on Docker Desktop; discover on Linux) |
+| `ATP_BACKEND_HOST` | `0.0.0.0` | In-container listen address |
+| `ATP_BACKEND_PORT` | `8000` | In-container backend port (host publish defaults to `8000:8000`; override with `ATP_BACKEND_HOST_PORT`) |
 | `ATP_TESTRUNNER_IMAGE` | `ai-test-platform-testrunner` | Must match the compose testrunner image |
+| `ATP_AUTO_REPAIR_MAX_ROUNDS` | `20` | Repair rounds per pipeline run (1–50; M16-A config layer) |
+| `ATP_REPAIR_MAX_ATTEMPTS` | `3` | Candidates validated per repair round (1–10; the whole slice is validated, then the largest compatible batch is re-validated) |
 | `ATP_PIPELINE_STUCK_TIMEOUT_SECONDS` | `1800` | M16-A pipeline recovery timeout |
 
-The backend does **not** load `.env` itself; uvicorn is launched with the
-values from the compose `environment` block.
+Host ports default to frontend `5173:80` and backend `8000:8000`. Override them
+with `ATP_FRONTEND_HOST_PORT` / `ATP_BACKEND_HOST_PORT` when a port is already in
+use (for example `ATP_BACKEND_HOST_PORT=8011 docker compose up -d`). The backend
+does **not** load `.env` itself; uvicorn is launched with the values from the
+compose `environment` block.
 
 ## Testrunner image build
 
@@ -205,8 +231,10 @@ Neither images nor containers hold workspace state. Nothing else is persisted.
   what the backend container healthcheck and the compose dependency ordering
   use.
 
-Both are proxied through nginx at the frontend port:
-`http://localhost:8080/health` and `http://localhost:8080/ready`.
+Both are proxied through nginx at the frontend port and are also served
+directly by the published backend port:
+`http://localhost:5173/health` (proxied) and `http://localhost:8000/health`
+(direct).
 
 ## from-path exclusion (M16-B security boundary)
 
@@ -239,23 +267,29 @@ Consequences:
 
 | Symptom | Likely cause / fix |
 |---|---|
-| `/ready` 503, Docker probe failing | `ATP_DOCKER_GID` wrong — re-check with `stat -c '%g' /var/run/docker.sock`; confirm socket mounted |
-| Backend `unhealthy` on first up | Backend still init-ing; wait for `start_period`. If it stays unhealthy, `docker compose logs backend` |
-| Execution errors on `-v` mounts | Workspace bind not at the identical path, or `TMPDIR` not under the workspace |
-| `docker: permission denied` | Backend process group lacks the Docker GID — verify `group_add` + `.env` |
-| Port conflict | Change `ATP_FRONTEND_PORT` |
+| `/ready` 503, Docker probe failing | `ATP_DOCKER_GID` wrong — Docker Desktop: `0`; Linux: `stat -c '%g' /var/run/docker.sock`; confirm socket mounted |
+| Backend `unhealthy` on first up | Backend still init-ing (first start also chowns the workspace); wait for `start_period`. If it stays unhealthy, `docker compose logs backend` |
+| Execution errors on `-v` mounts | `ATP_WORKSPACE_CONTAINER_PATH` is not daemon-resolvable (Linux must be the identical path; Windows must be the `/run/desktop/mnt/host/...` form), or `TMPDIR` not under the workspace |
+| `docker: permission denied` | Backend process group lacks the socket GID — verify `group_add` + `.env` |
+| Port conflict on 5173/8000 | Set `ATP_FRONTEND_HOST_PORT` / `ATP_BACKEND_HOST_PORT`, or stop the conflicting process (e.g. a local dev server) |
 | Container `docker build` fallback slow | Pre-build the testrunner image (see above) |
 
-## Windows Docker Desktop limitations
+## Windows Docker Desktop
 
-- Windows itself is **not** a target; the Linux VM (WSL2) engine runs the
-  containers, and recommended paths like `/var/lib/ai-test-platform/workspace`
-  live inside the VM.
-- Bind sources are auto-translated by Docker Desktop; keep the workspace on
-  the VM-side path (as documented) for predictable behavior. A host `C:\…`
-  path would not be resolvable by the backend's later `-v` mounts.
-- `group_add` semantics and GID discovery behave as on a Linux host **inside
-  the VM** (`docker run --rm alpine ls -ln /var/run/docker.sock` to inspect).
+Windows is supported via Docker Desktop (Linux containers, WSL2 engine):
+
+- **Workspace:** host `D:\...\backend\workspace` bound to its daemon view
+  `/run/desktop/mnt/host/d/...\backend/workspace` — see
+  [Host workspace requirement](#host-workspace-requirement). This keeps
+  uploads/artifacts on the Windows filesystem (not inside the VM) and lets the
+  daemon resolve the backend's nested testrunner binds.
+- **Socket GID:** `ATP_DOCKER_GID=0` (socket is `root:root 0660` in the VM).
+- **First start** chowns the bind-mounted workspace (`chown -R`) which on
+  Windows bind mounts takes a few seconds; the backend healthcheck
+  `start_period` covers this.
+- The Docker CLI inside the backend talks to the mounted socket exactly as on
+  Linux (Docker-out-of-Docker); dynamic testrunner containers run as siblings
+  on the Docker Desktop daemon.
 
 ## Linux primary target
 
@@ -268,6 +302,32 @@ The stack runs **exactly one uvicorn worker**. The backend uses in-process
 per-project locks and runs the pipeline inline during requests; multiple
 workers would break concurrency guarantees. Horizontal scaling is out of scope
 for M16-B.
+
+## Repair crash recovery
+
+Multi-file repair approval (M11, Phase 5G) writes a durable transaction journal
+at `workspace/<id>/.meta/repair_transaction.json` after all replacements are
+staged and before the first one lands. If the backend is killed mid-application
+(crash, `docker compose restart`, or a dev `--reload` restart), the next
+approval or pipeline **Resume** reconciles the journal:
+
+- files still matching the recorded original are completed from the journal;
+- files matching neither the recorded original nor the recorded replacement
+  (external edits) abort recovery — no file is overwritten and the conflicts
+  are named in the failure reason;
+- if every file is already replaced, only final validation is re-run (the
+  patch is never applied twice);
+- a corrupt or incomplete journal is refused (HTTP 409) and preserved for
+  inspection.
+
+The journal is removed only after the outcome is durably recorded in
+`.meta/repair.json`. There is **no cross-file atomicity**: each replacement is
+individually atomic (temp file + `os.replace`), but a crash leaves the file set
+partially applied until reconciliation. Recovery assumes the documented
+single-worker, single-process deployment; multiple backend processes against
+one workspace are unsupported. In local development, avoid restarting uvicorn
+(`--reload`) while an approval request is in flight; if it happens, recovery
+handles it on the next approval or Resume.
 
 ## Known security boundary
 

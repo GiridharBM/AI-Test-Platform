@@ -61,9 +61,9 @@ describe('ArtifactsOverview', () => {
     const project = projectDetailsFixture()
     render(<ArtifactsOverview project={project} />)
     const execution = screen.getByText('Test execution').closest('li')
-    expect(execution?.className).toContain('border-red-800/50')
+    expect(execution?.className).toContain('border-red-200')
     const retest = screen.getByText('Re-test').closest('li')
-    expect(retest?.className).toContain('border-red-800/50')
+    expect(retest?.className).toContain('border-red-200')
   })
 
   it('shows coverage-awaiting and repair-awaiting states as warnings', () => {
@@ -79,8 +79,8 @@ describe('ArtifactsOverview', () => {
     })
     render(<ArtifactsOverview project={project} />)
     const evaluation = screen.getByText('Evaluation').closest('li')
-    expect(evaluation?.className).toContain('border-amber-700/50')
+    expect(evaluation?.className).toContain('border-amber-200')
     const repair = screen.getByText('Source repair').closest('li')
-    expect(repair?.className).toContain('border-amber-700/50')
+    expect(repair?.className).toContain('border-amber-200')
   })
 })

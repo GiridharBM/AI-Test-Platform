@@ -5,13 +5,17 @@ and ProjectProfile. Pure template-based — no LLM, no code execution.
 Generated files use NotImplementedError placeholders for human/AI completion.
 """
 
+import hashlib
 from datetime import datetime, timezone
 
 from app.core import config
 from app.models.codemap import CodeMap, SourceClass, SourceFunction
 from app.models.project import ProjectProfile
 from app.models.test_generation import (
+    PLATFORM_ORIGIN_AI,
+    PLATFORM_ORIGIN_DETERMINISTIC,
     GeneratedTestFile,
+    GenerationLedgerEntry,
     GenerationSummary,
     TestGenerationResult,
 )
@@ -90,6 +94,7 @@ def generate_test_scaffolds(
             target_count=len(module_specs),
             priority_range=f"{p_min}-{p_max}" if p_min != p_max else str(p_min),
             framework=framework,
+            origin=PLATFORM_ORIGIN_DETERMINISTIC,
         ))
 
         total_functions += func_count
@@ -412,7 +417,12 @@ def write_generated_files(
     result: TestGenerationResult,
     workspace,
 ) -> None:
-    """Write generated test files to the workspace."""
+    """Write generated test files and build the P3 generation ledger.
+
+    The ledger binds each platform-generated file to the origin recorded at its
+    creation path and the hash of the exact bytes written. Files without an
+    explicit platform origin are excluded (fail closed) and warned about.
+    """
     from pathlib import Path
     ws = workspace
     gen_dir = Path(ws) / result.project_id / "generated_tests"
@@ -422,7 +432,25 @@ def write_generated_files(
     if not init_path.exists():
         init_path.write_text("", encoding="utf-8")
 
+    ledger: list[GenerationLedgerEntry] = []
+    platform_origins = (PLATFORM_ORIGIN_DETERMINISTIC, PLATFORM_ORIGIN_AI)
     for gf in result.files:
         dest = gen_dir / gf.file_path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(gf.content, encoding="utf-8")
+        if gf.origin not in platform_origins:
+            result.warnings.append(
+                f"Generated file {gf.file_path} has no explicit creation origin; "
+                "excluded from the generation ledger."
+            )
+            continue
+        # Hash the on-disk bytes (text-mode writes may translate newlines) so
+        # the ledger binds what the sandbox will actually execute.
+        ledger.append(
+            GenerationLedgerEntry(
+                tests_rel_path=gf.file_path,
+                content_sha256=hashlib.sha256(dest.read_bytes()).hexdigest(),
+                origin=gf.origin,
+            )
+        )
+    result.generation_ledger = sorted(ledger, key=lambda entry: entry.tests_rel_path)

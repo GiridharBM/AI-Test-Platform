@@ -29,17 +29,19 @@ Readiness: `GET http://localhost:8000/ready`
 ## Test
 
 ```bash
-pytest          # 752 collected — ingestion, profiling, discovery, planning,
+pytest          # 1244 collected — ingestion, profiling, discovery, planning,
                 # generation, execution, diagnosis, improvement, retest,
-                # evaluation, API, security, source repair
+                # evaluation, API, security, source repair, AI inference
 ```
 
-Verified baseline: 752 collected / 749 passed / 3 skipped / 0 failed.
+Verified baseline: 1244 collected / 1241 passed / 3 skipped / 0 failed.
+Skips are Windows symlink-privilege tests; Docker-gated live tests skip
+only when Docker is unavailable.
 
 ## Layout
 
 - `app/main.py` — FastAPI application entry point, `/health`, `/ready` endpoints
-- `app/api/` — API routers (projects, retest, evaluate)
+- `app/api/` — API router (projects)
 - `app/agents/` — deterministic failure diagnosis + optional local/private AI boundary (M7)
 - `app/code_intelligence/` — parsing and code understanding (future)
 - `app/evaluation/` — dynamic coverage, bounded mutation testing, CPU/GPU benchmark, and evaluation orchestrator (M10)
@@ -52,8 +54,8 @@ Verified baseline: 752 collected / 749 passed / 3 skipped / 0 failed.
   - source-code repair with human approval (M11)
   - persistence, recovery, pipeline state management (M15)
   - project discovery and observability
-- `app/core/config.py` — configuration; a few deployment values are overridable via `ATP_*` environment variables (see root `.env.example`): `ATP_WORKSPACE_DIR`, `ATP_BACKEND_HOST`, `ATP_BACKEND_PORT`, `ATP_PIPELINE_STUCK_TIMEOUT_SECONDS`, `ATP_TESTRUNNER_IMAGE`. Invalid overrides fail loudly at import; none are logged.
-- `tests/` — pytest suite (752 tests)
+- `app/core/config.py` — configuration; a few deployment values are overridable via `ATP_*` environment variables (see root `.env.example`): `ATP_WORKSPACE_DIR`, `ATP_BACKEND_HOST`, `ATP_BACKEND_PORT`, `ATP_PIPELINE_STUCK_TIMEOUT_SECONDS`, `ATP_TESTRUNNER_IMAGE`, `ATP_LLM_ENABLED`, `ATP_LLM_PROVIDER`, `ATP_LLM_TIMEOUT_SECONDS`, `ATP_LLM_ENDPOINT`, `ATP_LLM_MODEL`, `ATP_LLM_CONNECT_TIMEOUT_SECONDS`, `ATP_LLM_MIN_VRAM_MB`, `ATP_LLM_MAX_PROMPT_CHARS`, `ATP_LLM_ENABLE_DIAGNOSE`, `ATP_LLM_ENABLE_GENERATE`, `ATP_LLM_ENABLE_REPAIR`. Invalid overrides fail loudly at import; none are logged. The `ATP_LLM_*` group controls local inference only — every AI stage stays disabled by default (master switch plus per-stage flags), the runtime is a separate sidecar process, and every stage fails safe to its deterministic baseline with a warning.
+- `tests/` — pytest suite (1244 tests, incl. AI inference and adversarial suites)
 
 ## Key Milestones in Backend
 

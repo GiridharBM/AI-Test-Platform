@@ -72,13 +72,22 @@ def generate_test_plan(
 
     summary = _build_summary(specs, codemap)
 
-    return TestPlan(
+    plan = TestPlan(
         project_id=codemap.project_id,
         created_at=datetime.now(timezone.utc),
         specs=specs,
         summary=summary,
         warnings=warnings,
     )
+
+    # Optional AI discovery notes (advisory warnings only; specs untouched).
+    try:
+        from app.services import ai_discovery as ai_disc
+
+        plan.warnings.extend(ai_disc.maybe_append_ai_discovery(plan, codemap))
+    except Exception as exc:  # fail-safe: deterministic plan stands
+        plan.warnings.append(f"AI discovery skipped: {exc}")
+    return plan
 
 
 def _build_spec(
@@ -90,6 +99,10 @@ def _build_spec(
     tested_targets: set[str],
 ) -> TestSpec:
     """Build a single TestSpec for a testable target."""
+    # _find_source may resolve a SourceClass for class targets; per-function
+    # signals (args, async, decorators) apply to functions/methods only.
+    if not isinstance(func, SourceFunction):
+        func = None
     priority = _risk_to_priority(risk)
     test_type = _infer_test_type(target, risk)
     edge_cases = _infer_edge_cases(func) if func else []

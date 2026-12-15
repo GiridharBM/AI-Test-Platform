@@ -10,6 +10,7 @@ Security model (Milestone 2):
 - No uploaded code is ever executed, imported or installed.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -22,10 +23,30 @@ from fastapi import HTTPException
 
 from app.core import config
 from app.core.logging import log_event
-from app.models.project import ProjectMeta
+from app.models.project import (
+    INGEST_ORIGIN_USER_PATH,
+    INGEST_ORIGIN_USER_UPLOAD,
+    IngestManifest,
+    IngestManifestEntry,
+    ProjectMeta,
+)
+from app.models.test_generation import (
+    ASSET_ORIGIN_USER,
+    PLATFORM_ORIGIN_AI,
+    PLATFORM_ORIGIN_DETERMINISTIC,
+    GeneratedTestFile,
+    GenerationLedgerEntry,
+    MergeMapEntry,
+    TestGenerationResult,
+    compute_asset_id,
+)
 
 _META_DIR = ".meta"
 _SOURCE_DIR = "source"
+_INGEST_MANIFEST_NAME = "ingest_manifest.json"
+_INGEST_MANIFEST_SCHEMA_VERSION = 1
+_TEST_GENERATION_SCHEMA_VERSION = 1
+_HASH_CHUNK_SIZE = 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +150,33 @@ def _wrapper_prefix(relative_paths: list[str]) -> str:
     if f"{prefix}/__init__.py" in relative_paths:
         return ""
     return prefix
+
+
+def _upload_layout_warnings(stored_paths: list[str]) -> list[str]:
+    """Advisory layout warnings for an uploaded project's stored paths.
+
+    One heuristic: the source root holds exactly one entry and it is a
+    directory — typical of a doubly nested upload where only the outer
+    wrapper could be stripped. The sandbox mounts /source as the import root
+    (PYTHONPATH=/source), so user behavioral tests importing modules by name
+    (``from calc import add``) cannot resolve anything one level deeper.
+    Never a hard error and never triggers automatic stripping: the extra
+    directory may be a real module namespace. A directory importing as a real
+    package (has ``__init__.py``) or holding files directly at the source
+    root is not flagged.
+    """
+    tops = {p.split("/", 1)[0] for p in stored_paths}
+    if len(tops) != 1 or any("/" not in p for p in stored_paths):
+        return []
+    top = next(iter(tops))
+    if f"{top}/__init__.py" in stored_paths:
+        return []
+    return [
+        f"Uploaded project appears nested: the source root contains only the "
+        f"directory '{top}/'. Tests importing modules by name (for example "
+        f"'from calc import add') will not resolve this directory. If this was "
+        f"unintended, re-upload the inner folder itself."
+    ]
 
 
 def project_dir(workspace: Path, project_id: str) -> Path:
@@ -237,6 +285,279 @@ def read_test_generation(workspace: Path, project_id: str) -> str | None:
     if not gen_path.is_file():
         return None
     return gen_path.read_text(encoding="utf-8")
+
+
+def validate_merge_map(
+    project_id: str,
+    merged_user_files: list[str],
+    merge_map: list[MergeMapEntry],
+) -> None:
+    """Validate a persisted merge map for path/identity/consistency (P2).
+
+    A server-written map must be an unambiguous one-to-one binding between
+    merged executed files and source assets. Conflicts fail closed with 409
+    instead of being silently resolved.
+
+    An empty map is accepted for legacy artifacts that predate P2: it contains
+    no evidence, so consumers must treat every merged file as unknown rather
+    than trusting the legacy ``merged_user_files`` names.
+    """
+    if not merge_map:
+        return
+
+    seen_names: set[str] = set()
+    seen_sources: set[str] = set()
+    for entry in merge_map:
+        if entry.merged_name in seen_names:
+            raise IngestionError(
+                status_code=409,
+                detail=f"Duplicate merged test name in merge map: {entry.merged_name!r}.",
+            )
+        if entry.source_rel_path in seen_sources:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Ambiguous merge map: multiple entries reference source "
+                    f"{entry.source_rel_path!r}."
+                ),
+            )
+        seen_names.add(entry.merged_name)
+        seen_sources.add(entry.source_rel_path)
+
+        try:
+            normalized_source = sanitize_relative_path(entry.source_rel_path)
+        except IngestionError:
+            normalized_source = None
+        if normalized_source != entry.source_rel_path:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Unsafe or non-normalized merge map source path: "
+                    f"{entry.source_rel_path!r}."
+                ),
+            )
+
+        try:
+            normalized_name = sanitize_relative_path(entry.merged_name)
+        except IngestionError:
+            normalized_name = None
+        if normalized_name != entry.merged_name or "/" in entry.merged_name:
+            raise IngestionError(
+                status_code=409,
+                detail=f"Unsafe merged test name in merge map: {entry.merged_name!r}.",
+            )
+
+        expected_asset_id = compute_asset_id(
+            project_id, ASSET_ORIGIN_USER, entry.source_rel_path
+        )
+        if entry.asset_id != expected_asset_id:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Merge map asset identity does not match its source path: "
+                    f"{entry.merged_name!r}."
+                ),
+            )
+
+    if len(merged_user_files) != len(set(merged_user_files)):
+        raise IngestionError(
+            status_code=409,
+            detail="Duplicate merged user file entries; provenance is ambiguous.",
+        )
+    if set(merged_user_files) != seen_names:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Merge map does not match merged_user_files exactly; "
+                "provenance is missing or ambiguous."
+            ),
+        )
+
+
+def read_merge_map(
+    workspace: Path, project_id: str
+) -> dict[str, MergeMapEntry] | None:
+    """Read and validate the persisted P2 merge map.
+
+    Returns ``None`` when no test generation artifact exists. An artifact
+    without merge-map records (legacy) yields an empty dict. Existing but
+    corrupt, unsupported, conflicting, or ambiguous evidence raises 409:
+    callers must fail closed rather than guess provenance.
+    """
+    raw = read_test_generation(workspace, project_id)
+    if raw is None:
+        return None
+    try:
+        result = TestGenerationResult.model_validate_json(raw)
+    except Exception:
+        log_event(
+            logger, logging.ERROR, "merge_map_corrupt",
+            project_id=project_id,
+        )
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Test generation metadata is unreadable (corrupt); "
+                "the merge map cannot be trusted."
+            ),
+        ) from None
+    if result.schema_version != _TEST_GENERATION_SCHEMA_VERSION:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Unsupported test generation schema version: "
+                f"{result.schema_version}."
+            ),
+        )
+    if result.project_id != project_id:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Test generation metadata project id does not match the "
+                "requested project."
+            ),
+        )
+    validate_merge_map(project_id, result.merged_user_files, result.merge_map)
+    return {entry.merged_name: entry for entry in result.merge_map}
+
+
+def validate_generation_ledger(
+    files: list[GeneratedTestFile],
+    ledger: list[GenerationLedgerEntry],
+) -> None:
+    """Validate the P3 generation ledger against the generated files.
+
+    Every platform-origin file must have exactly one hash-bound ledger entry
+    with a matching creation-path origin. Paths, identities, and consistency
+    errors fail closed with 409. An empty ledger is accepted only for legacy
+    artifacts whose files carry no explicit platform origin (they are
+    ``unknown_legacy`` and consumers must not trust them).
+    """
+    file_origins: dict[str, str] = {}
+    for gf in files:
+        if gf.file_path in file_origins:
+            raise IngestionError(
+                status_code=409,
+                detail=f"Duplicate generated test file identity: {gf.file_path!r}.",
+            )
+        file_origins[gf.file_path] = gf.origin
+
+    platform_files = {
+        path
+        for path, origin in file_origins.items()
+        if origin in (PLATFORM_ORIGIN_DETERMINISTIC, PLATFORM_ORIGIN_AI)
+    }
+    if not ledger:
+        if platform_files:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Generated files declare platform origins but the "
+                    "generation ledger is missing."
+                ),
+            )
+        return
+
+    seen: set[str] = set()
+    for entry in ledger:
+        if entry.tests_rel_path in seen:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Duplicate generation ledger identity: "
+                    f"{entry.tests_rel_path!r}."
+                ),
+            )
+        seen.add(entry.tests_rel_path)
+
+        try:
+            normalized = sanitize_relative_path(entry.tests_rel_path)
+        except IngestionError:
+            normalized = None
+        if normalized != entry.tests_rel_path:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Unsafe or non-normalized generation ledger path: "
+                    f"{entry.tests_rel_path!r}."
+                ),
+            )
+
+        recorded_origin = file_origins.get(entry.tests_rel_path)
+        if recorded_origin is None:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Generation ledger entry is not backed by a generated "
+                    f"file: {entry.tests_rel_path!r}."
+                ),
+            )
+        if recorded_origin != entry.origin:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Generation ledger origin conflicts with the creation "
+                    f"record for {entry.tests_rel_path!r}."
+                ),
+            )
+
+    if seen != platform_files:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Generation ledger does not cover exactly the generated "
+                "platform files; provenance is missing or ambiguous."
+            ),
+        )
+
+
+def read_generation_ledger(
+    workspace: Path, project_id: str
+) -> dict[str, GenerationLedgerEntry] | None:
+    """Read and validate the persisted P3 generation ledger.
+
+    Returns ``None`` when no test generation artifact exists. An artifact
+    without a ledger (legacy) yields an empty dict. Existing but corrupt,
+    unsupported, conflicting, or ambiguous evidence raises 409: callers must
+    fail closed rather than guess provenance.
+    """
+    raw = read_test_generation(workspace, project_id)
+    if raw is None:
+        return None
+    try:
+        result = TestGenerationResult.model_validate_json(raw)
+    except Exception:
+        log_event(
+            logger, logging.ERROR, "generation_ledger_corrupt",
+            project_id=project_id,
+        )
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Test generation metadata is unreadable (corrupt); "
+                "the generation ledger cannot be trusted."
+            ),
+        ) from None
+    if result.schema_version != _TEST_GENERATION_SCHEMA_VERSION:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Unsupported test generation schema version: "
+                f"{result.schema_version}."
+            ),
+        )
+    if result.project_id != project_id:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Test generation metadata project id does not match the "
+                "requested project."
+            ),
+        )
+    validate_generation_ledger(result.files, result.generation_ledger)
+    return {
+        entry.tests_rel_path: entry for entry in result.generation_ledger
+    }
 
 
 def save_execution(workspace: Path, exec_json: str) -> None:
@@ -351,6 +672,368 @@ def read_repair(workspace: Path, project_id: str) -> str | None:
     return repair_path.read_text(encoding="utf-8")
 
 
+def save_repair_transaction(workspace: Path, transaction_json: str) -> None:
+    """Persist the in-flight repair-transaction journal under .meta/.
+
+    Written atomically after all patched files are staged and before the
+    first source-file replacement; it is the durable record recovery uses
+    to reconcile an interrupted application.
+    """
+    pid = json.loads(transaction_json)["project_id"]
+    meta_path = project_dir(workspace, pid) / _META_DIR / "repair_transaction.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(meta_path, transaction_json)
+
+
+def read_repair_transaction(workspace: Path, project_id: str) -> str | None:
+    """Read the repair-transaction journal. Returns None if not found."""
+    tx_path = project_dir(workspace, project_id) / _META_DIR / "repair_transaction.json"
+    if not tx_path.is_file():
+        return None
+    return tx_path.read_text(encoding="utf-8")
+
+
+def delete_repair_transaction(workspace: Path, project_id: str) -> None:
+    """Remove the repair-transaction journal once its outcome is persisted.
+
+    A deletion failure is logged, never raised: the journal simply remains
+    on disk and the next approval reconciles it idempotently.
+    """
+    tx_path = project_dir(workspace, project_id) / _META_DIR / "repair_transaction.json"
+    try:
+        tx_path.unlink(missing_ok=True)
+    except OSError:
+        log_event(
+            logger, logging.WARNING, "repair_transaction_cleanup_failed",
+            project_id=project_id,
+        )
+
+
+def _is_junction(path: Path) -> bool:
+    """Best-effort Windows junction/reparse-point detection.
+
+    ``Path.is_junction`` exists on Python 3.12+. On platforms without it the
+    realpath containment check in the scan remains the enforcing layer. If the
+    check itself fails, treat the path as a junction (fail closed: do not
+    traverse it).
+    """
+    checker = getattr(path, "is_junction", None)
+    if checker is None:
+        return False
+    try:
+        return bool(checker())
+    except OSError:
+        return True
+
+
+def _read_and_hash_bounded(path: Path, limit: int) -> tuple[str | None, int, bool]:
+    """Hash a file from a single opened handle without exceeding ``limit``.
+
+    Returns ``(sha256_hex, bytes_consumed, over_limit)``. ``over_limit`` is
+    True when the opened file is larger than ``limit`` or changes size during
+    the read, in which case no digest is returned. At most ``limit + 1`` bytes
+    are ever read.
+
+    The size decision is made from the opened descriptor (``fstat``) and
+    re-checked after reading, so growth between stat and read cannot force an
+    unbounded read. A hostile concurrent writer can still swap the path before
+    ``open`` (no portable O_NOFOLLOW on Windows); recorded digests are always
+    of bytes actually read and verification re-checks realpath containment, so
+    this can only cause later verification failure, never trusted status.
+    Raises ``OSError`` when the file cannot be opened/read.
+    """
+    digest = hashlib.sha256()
+    consumed = 0
+    with open(path, "rb") as fh:
+        if os.fstat(fh.fileno()).st_size > limit:
+            return None, 0, True
+        while consumed < limit:
+            chunk = fh.read(min(_HASH_CHUNK_SIZE, limit - consumed))
+            if not chunk:
+                break
+            digest.update(chunk)
+            consumed += len(chunk)
+        # One extra byte proves the file does not continue past the budget.
+        if fh.read(1):
+            return None, consumed, True
+        if os.fstat(fh.fileno()).st_size != consumed:
+            # The file changed size while being read; the digest is not a
+            # stable snapshot of the file.
+            return None, consumed, True
+    return digest.hexdigest(), consumed, False
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _ingest_manifest_path(workspace: Path, project_id: str) -> Path:
+    return project_dir(workspace, project_id) / _META_DIR / _INGEST_MANIFEST_NAME
+
+
+def save_ingest_manifest(workspace: Path, manifest_json: str) -> None:
+    """Persist the ingest manifest under .meta/ (atomic, durable)."""
+    pid = json.loads(manifest_json)["project_id"]
+    manifest_path = _ingest_manifest_path(workspace, pid)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(manifest_path, manifest_json)
+
+
+def _validate_ingest_manifest(
+    workspace: Path, project_id: str, manifest: IngestManifest
+) -> None:
+    """Reject semantically invalid manifests (fail closed, explicit 409)."""
+    if manifest.schema_version != _INGEST_MANIFEST_SCHEMA_VERSION:
+        raise IngestionError(
+            status_code=409,
+            detail=(
+                "Unsupported ingest manifest schema version: "
+                f"{manifest.schema_version}."
+            ),
+        )
+    if manifest.project_id != project_id:
+        raise IngestionError(
+            status_code=409,
+            detail="Ingest manifest project id does not match the requested project.",
+        )
+    try:
+        meta = read_meta(workspace, project_id)
+    except IngestionError as exc:
+        # Missing metadata: origin cannot be cross-checked (verify still fails
+        # closed via the source-root lookup). Corrupt metadata is authoritative
+        # failure and must propagate.
+        if exc.status_code != 404:
+            raise
+    else:
+        if manifest.project_origin != meta.origin:
+            raise IngestionError(
+                status_code=409,
+                detail="Ingest manifest project origin does not match project metadata.",
+            )
+    seen: set[str] = set()
+    for entry in manifest.files:
+        if entry.source_rel_path in seen:
+            raise IngestionError(
+                status_code=409,
+                detail=f"Duplicate ingest manifest path: {entry.source_rel_path!r}.",
+            )
+        seen.add(entry.source_rel_path)
+        try:
+            normalized = sanitize_relative_path(entry.source_rel_path)
+        except IngestionError:
+            normalized = None
+        if normalized != entry.source_rel_path:
+            raise IngestionError(
+                status_code=409,
+                detail=(
+                    "Unsafe or non-normalized ingest manifest path: "
+                    f"{entry.source_rel_path!r}."
+                ),
+            )
+
+
+def read_ingest_manifest(workspace: Path, project_id: str) -> IngestManifest | None:
+    """Read and validate the persisted ingest manifest.
+
+    Missing manifest -> None (no provenance recorded). A manifest that exists
+    but cannot be parsed, fails semantic validation, or is bound to a different
+    project raises an explicit 409: invalid provenance is never silently
+    treated as valid or as absent.
+    """
+    manifest_path = _ingest_manifest_path(workspace, project_id)
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = IngestManifest.model_validate_json(
+            manifest_path.read_text(encoding="utf-8")
+        )
+    except Exception:
+        log_event(
+            logger, logging.ERROR, "ingest_manifest_corrupt",
+            project_id=project_id,
+        )
+        raise IngestionError(
+            status_code=409,
+            detail="Ingest manifest is unreadable (corrupt); provenance cannot be determined.",
+        ) from None
+    _validate_ingest_manifest(workspace, project_id, manifest)
+    return manifest
+
+
+def verify_manifest_entry(
+    workspace: Path, project_id: str, source_rel_path: str
+) -> bool:
+    """True only when the manifest records this exact path with a hash that
+    matches the current stored bytes.
+
+    Fail closed: missing manifest, corrupt or semantically invalid manifest,
+    truncated (incomplete) manifest, absent entry, unsafe or non-normalized
+    path, resolution outside the project source root, missing file, or hash
+    mismatch all return False. This helper never grants trusted status on
+    unverifiable evidence and never raises for these cases.
+    """
+    try:
+        manifest = read_ingest_manifest(workspace, project_id)
+        if manifest is None or manifest.truncated:
+            return False
+        entry = next(
+            (e for e in manifest.files if e.source_rel_path == source_rel_path),
+            None,
+        )
+        if entry is None:
+            return False
+        if sanitize_relative_path(source_rel_path) != source_rel_path:
+            return False
+        root_real = os.path.realpath(str(source_root(workspace, project_id)))
+        target_real = os.path.realpath(
+            os.path.join(root_real, *PurePosixPath(source_rel_path).parts)
+        )
+        if os.path.commonpath([root_real, target_real]) != root_real:
+            return False
+        if not os.path.isfile(target_real):
+            return False
+        digest = hashlib.sha256()
+        with open(target_real, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == entry.sha256
+    except (IngestionError, OSError, ValueError):
+        return False
+
+
+def _build_path_manifest(root: Path, project_id: str) -> IngestManifest:
+    """Deterministically record every safely readable file under a registered
+    local project root.
+
+    Boundary and bounds:
+    - Symlinks are never followed (walk ``followlinks=False``, symlinked files
+      skipped) and Windows junctions/reparse-point directories are pruned;
+      each candidate must also realpath-resolve inside the registered root.
+    - Files are hashed from a single opened handle with a strict per-file and
+      cumulative byte budget; a file is never read when doing so would exceed
+      ``MAX_TOTAL_SIZE_BYTES``, and growth during the read is detected.
+    - Ignored directories follow the platform scan rules.
+    - Oversized, unreadable, unstable, out-of-boundary, or non-normalizable
+      paths are excluded and mark the manifest ``truncated``; hitting a
+      file-count or total-size cap stops the scan and marks it ``truncated``.
+
+    Residual limitation: no portable API can pin a path between the realpath
+    containment check and ``open`` (Windows has no ``O_NOFOLLOW``). A hostile
+    writer with concurrent write access to the registered tree can still swap
+    a file; bytes read stay strictly bounded, every digest is of bytes actually
+    read, and verification re-checks realpath containment and content hashes,
+    so such a race can only cause fail-closed verification later — never grant
+    trusted status. Execution-time content binding is P6, not P1.
+    """
+    ingested_at = _now()
+    files: list[IngestManifestEntry] = []
+    total_bytes = 0
+    truncated = False
+    stopped = False
+    try:
+        root_real = os.path.realpath(str(root))
+    except OSError:
+        root_real = str(root)
+
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal truncated
+        truncated = True
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_on_walk_error
+    ):
+        if stopped:
+            break
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in config.IGNORED_DIRS
+            and not _is_junction(Path(dirpath) / d)
+        )
+        for name in sorted(filenames):
+            if len(files) >= config.MAX_UPLOAD_FILES:
+                truncated = True
+                stopped = True
+                break
+            remaining = config.MAX_TOTAL_SIZE_BYTES - total_bytes
+            if remaining <= 0:
+                truncated = True
+                stopped = True
+                break
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+                normalized = sanitize_relative_path(rel)
+            except (IngestionError, ValueError):
+                truncated = True
+                continue
+            if normalized != rel:
+                # Keep the writer aligned with the reader/verifier; such a
+                # path could never verify later.
+                truncated = True
+                continue
+            try:
+                candidate_real = os.path.realpath(str(path))
+                inside = (
+                    os.path.commonpath([root_real, candidate_real]) == root_real
+                )
+            except (OSError, ValueError):
+                inside = False
+            if not inside:
+                truncated = True
+                continue
+
+            limit = min(config.MAX_FILE_SIZE_BYTES, remaining)
+            try:
+                digest_hex, consumed, over = _read_and_hash_bounded(path, limit)
+            except OSError:
+                truncated = True
+                continue
+            if over:
+                truncated = True
+                if limit == remaining:
+                    # The total-size budget is what stopped us: do not read
+                    # any further file.
+                    stopped = True
+                    break
+                continue
+            files.append(
+                IngestManifestEntry(
+                    source_rel_path=rel,
+                    sha256=digest_hex,
+                    origin=INGEST_ORIGIN_USER_PATH,
+                    created_at=ingested_at,
+                )
+            )
+            total_bytes += consumed
+    files.sort(key=lambda e: e.source_rel_path)
+    return IngestManifest(
+        schema_version=_INGEST_MANIFEST_SCHEMA_VERSION,
+        project_id=project_id,
+        project_origin="path",
+        created_at=ingested_at,
+        truncated=truncated,
+        files=files,
+    )
+
+
+def _persist_ingest_manifest(workspace: Path, manifest: IngestManifest) -> None:
+    """Best-effort manifest persistence: failure must never break ingestion.
+
+    Provenance is then simply absent, and every consumer fails closed rather
+    than trusting unrecorded files.
+    """
+    try:
+        save_ingest_manifest(workspace, manifest.model_dump_json())
+    except OSError:
+        log_event(
+            logger, logging.WARNING, "ingest_manifest_write_failed",
+            project_id=manifest.project_id,
+        )
+
+
 def save_upload(
     files: list[tuple[str, bytes]],
     workspace: Path | None = None,
@@ -397,11 +1080,17 @@ def save_upload(
     # then resolves user + generated `from calc import add` identically.
     strip_prefix = _wrapper_prefix([rel for rel, _ in sanitized])
 
+    # P1 ingest manifest timestamp: one timestamp for the ingestion act.
+    ingested_at = _now()
+
     try:
+        stored_paths: list[str] = []
+        manifest_files: dict[str, IngestManifestEntry] = {}
         for safe_rel, content in sanitized:
             rel = safe_rel
             if strip_prefix and rel.startswith(strip_prefix + "/"):
                 rel = rel[len(strip_prefix) + 1:]
+            stored_paths.append(rel)
             final = (dest_root / rel).resolve()
             # Defence in depth: even after sanitization, verify containment.
             if not final.is_relative_to(dest_root):
@@ -411,6 +1100,17 @@ def save_upload(
                 )
             final.parent.mkdir(parents=True, exist_ok=True)
             final.write_bytes(content)
+            # Duplicate stored paths are written in order (last write wins on
+            # disk); the manifest records exactly that final state. Entries are
+            # keyed by the platform's case-normalized path so aliases such as
+            # "A.py"/"a.py" collapse deterministically on case-insensitive
+            # filesystems (identity key elsewhere).
+            manifest_files[os.path.normcase(rel)] = IngestManifestEntry(
+                source_rel_path=rel,
+                sha256=_sha256_hex(content),
+                origin=INGEST_ORIGIN_USER_UPLOAD,
+                created_at=ingested_at,
+            )
     except Exception:
         # Never leave partial projects behind on failure.
         shutil.rmtree(project_dir(ws, project_id), ignore_errors=True)
@@ -421,9 +1121,21 @@ def save_upload(
         name=derive_project_name([rel for rel, _ in sanitized]),
         origin="upload",
         file_count=len(sanitized),
-        created_at=_now(),
+        created_at=ingested_at,
+        warnings=_upload_layout_warnings(stored_paths),
     )
     _write_meta(ws, meta)
+    _persist_ingest_manifest(
+        ws,
+        IngestManifest(
+            schema_version=_INGEST_MANIFEST_SCHEMA_VERSION,
+            project_id=meta.project_id,
+            project_origin=meta.origin,
+            created_at=ingested_at,
+            truncated=False,
+            files=sorted(manifest_files.values(), key=lambda e: e.source_rel_path),
+        ),
+    )
     log_event(
         logger, logging.INFO, "project_uploaded",
         project_id=meta.project_id, name=meta.name, origin=meta.origin,
@@ -487,6 +1199,12 @@ def register_local_project(raw_path: str, workspace: Path | None = None) -> Proj
         created_at=_now(),
     )
     _write_meta(ws, meta)
+    # P1 ingest manifest: record per-file provenance at the trusted path
+    # ingestion event (registration), before any discovery runs. Read-only:
+    # the user's directory is only ever read.
+    _persist_ingest_manifest(
+        ws, _build_path_manifest(resolved, meta.project_id)
+    )
     log_event(
         logger, logging.INFO, "project_registered",
         project_id=meta.project_id, name=meta.name, origin=meta.origin,

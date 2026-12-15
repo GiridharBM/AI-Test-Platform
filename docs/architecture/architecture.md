@@ -178,6 +178,8 @@ Milestone 6 (also implemented):
 - **Source-code repair with human approval** — consumes M8 `ImprovementResult` and M9 `ReTestResult` to apply targeted fixes to generated test files
 - **Deterministic repair** — evidence-based modifications to test scaffolds; never modifies original source code
 - **Human approval gate** — repair requires explicit approval before applying changes to the workspace
+- **Crash-safe application (Phase 5G)** — multi-file approval writes a durable transaction journal (`.meta/repair_transaction.json`) after staging and before the first replacement. A later approval reconciles an interrupted run: it completes only files still matching the recorded original, fails closed naming the files when current content matches neither recorded state (third-party edits are never overwritten), and re-runs final validation without re-applying when the source is already patched
+- **No cross-file atomicity claim** — each file replacement is individually atomic (temp + `os.replace`); the file set is not, so recovery reconciles instead of pretending atomicity
 - **Repair persistence** — structured results under `.meta/repair.json`
 - **Repair API** — POST /{id}/repair and repair on GET /{id}
 

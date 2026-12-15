@@ -25,6 +25,22 @@ _ATP_VARS = (
     "ATP_BACKEND_PORT",
     "ATP_PIPELINE_STUCK_TIMEOUT_SECONDS",
     "ATP_TESTRUNNER_IMAGE",
+    "ATP_LLM_ENABLED",
+    "ATP_LLM_PROVIDER",
+    "ATP_LLM_TIMEOUT_SECONDS",
+    "ATP_LLM_ENDPOINT",
+    "ATP_LLM_MODEL",
+    "ATP_LLM_CONNECT_TIMEOUT_SECONDS",
+    "ATP_LLM_MIN_VRAM_MB",
+    "ATP_LLM_MAX_PROMPT_CHARS",
+    "ATP_LLM_ENABLE_DIAGNOSE",
+    "ATP_LLM_ENABLE_GENERATE",
+    "ATP_LLM_ENABLE_REPAIR",
+    "ATP_LLM_ENABLE_DISCOVER",
+    "ATP_REPAIR_MAX_WORKERS",
+    "ATP_REPAIR_MAX_BATCH_SIZE",
+    "ATP_REPAIR_MAX_ATTEMPTS",
+    "ATP_AUTO_REPAIR_MAX_ROUNDS",
 )
 
 
@@ -90,6 +106,84 @@ class TestOverrides:
         assert env_config(
             {"ATP_TESTRUNNER_IMAGE": "registry.example.net/runner:v2"}
         ).EXECUTION_IMAGE_NAME == "registry.example.net/runner:v2"
+
+    def test_llm_stage_flags_default_off(self, env_config):
+        mod = env_config({})
+        assert mod.LLM_ENABLED is False
+        assert mod.DIAGNOSIS_AI_ENABLED is False
+        assert mod.GENERATE_AI_ENABLED is False
+        assert mod.REPAIR_AI_ENABLED is False
+
+    @pytest.mark.parametrize("var,attr", [
+        ("ATP_LLM_ENABLED", "LLM_ENABLED"),
+        ("ATP_LLM_ENABLE_DIAGNOSE", "DIAGNOSIS_AI_ENABLED"),
+        ("ATP_LLM_ENABLE_GENERATE", "GENERATE_AI_ENABLED"),
+        ("ATP_LLM_ENABLE_REPAIR", "REPAIR_AI_ENABLED"),
+        ("ATP_LLM_ENABLE_DISCOVER", "DISCOVER_AI_ENABLED"),
+    ])
+    def test_llm_stage_flag_overrides(self, var, attr, env_config):
+        assert getattr(env_config({var: "true"}), attr) is True
+        assert getattr(env_config({var: "0"}), attr) is False
+
+    @pytest.mark.parametrize("var", [
+        "ATP_LLM_ENABLED",
+        "ATP_LLM_ENABLE_DIAGNOSE",
+        "ATP_LLM_ENABLE_GENERATE",
+        "ATP_LLM_ENABLE_REPAIR",
+    ])
+    def test_llm_stage_flag_invalid_rejected(self, var, env_config):
+        with pytest.raises(ValueError):
+            env_config({var: "maybe"})
+
+
+    def test_repair_parallelism_defaults_sequential(self, env_config):
+        mod = env_config({})
+        assert mod.REPAIR_MAX_WORKERS == 1
+        assert mod.REPAIR_MAX_BATCH_SIZE == 4
+        assert mod.REPAIR_MAX_ATTEMPTS == 3
+        assert mod.REPAIR_MAX_ATTEMPTS_HARD_MAX == 10
+        assert mod.DISCOVER_AI_ENABLED is False
+
+    def test_repair_round_limit_defaults(self, env_config):
+        mod = env_config({})
+        assert mod.AUTO_REPAIR_MAX_ROUNDS == 20
+        assert mod.AUTO_REPAIR_MAX_ROUNDS_HARD_MAX == 50
+        assert mod.AUTO_REPAIR_MAX_ROUNDS <= mod.AUTO_REPAIR_MAX_ROUNDS_HARD_MAX
+
+    def test_repair_round_limit_override(self, env_config):
+        assert env_config(
+            {"ATP_AUTO_REPAIR_MAX_ROUNDS": "7"}
+        ).AUTO_REPAIR_MAX_ROUNDS == 7
+
+    @pytest.mark.parametrize("bad", ["0", "-3", "51", "abc"])
+    def test_repair_round_limit_invalid_rejected(self, bad, env_config):
+        with pytest.raises(ValueError):
+            env_config({"ATP_AUTO_REPAIR_MAX_ROUNDS": bad})
+
+    @pytest.mark.parametrize("var,attr,value", [
+        ("ATP_REPAIR_MAX_WORKERS", "REPAIR_MAX_WORKERS", "4"),
+        ("ATP_REPAIR_MAX_BATCH_SIZE", "REPAIR_MAX_BATCH_SIZE", "2"),
+        ("ATP_REPAIR_MAX_ATTEMPTS", "REPAIR_MAX_ATTEMPTS", "5"),
+    ])
+    def test_repair_parallelism_overrides(self, var, attr, value, env_config):
+        assert getattr(env_config({var: value}), attr) == int(value)
+
+    @pytest.mark.parametrize("var", [
+        "ATP_REPAIR_MAX_WORKERS",
+        "ATP_REPAIR_MAX_BATCH_SIZE",
+        "ATP_REPAIR_MAX_ATTEMPTS",
+    ])
+    @pytest.mark.parametrize("bad", ["0", "abc"])
+    def test_repair_parallelism_invalid_rejected(self, var, bad, env_config):
+        with pytest.raises(ValueError):
+            env_config({var: bad})
+
+    def test_repair_attempts_limit_boundaries(self, env_config):
+        # Min/max accepted; just outside the hard bounds fails loudly.
+        assert env_config({"ATP_REPAIR_MAX_ATTEMPTS": "1"}).REPAIR_MAX_ATTEMPTS == 1
+        assert env_config({"ATP_REPAIR_MAX_ATTEMPTS": "10"}).REPAIR_MAX_ATTEMPTS == 10
+        with pytest.raises(ValueError):
+            env_config({"ATP_REPAIR_MAX_ATTEMPTS": "11"})
 
 
 class TestValidation:

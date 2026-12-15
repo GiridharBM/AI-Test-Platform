@@ -50,6 +50,23 @@ def _env_int(
     return value
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """Like ``_env_str`` but parse a boolean override.
+
+    Accepts 1/true/yes/on and 0/false/no/off (case-insensitive, padded
+    values are stripped). Anything else raises at import time.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false/1/0), got {raw!r}")
+
+
 # --- Workspace layout -------------------------------------------------------
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKSPACE_DIR = Path(_env_str("ATP_WORKSPACE_DIR", str(BACKEND_DIR / "workspace")))
@@ -160,15 +177,82 @@ EXECUTION_DOCKER_PROBE_RETRIES = 2          # extra probes before declaring unav
 EXECUTION_DOCKER_PROBE_RETRY_DELAY = 1.0    # seconds between probe retries
 
 # --- Diagnosis limits (Milestone 7) ------------------------------------------
-DIAGNOSIS_AI_ENABLED = False              # local/private AI diagnosis is opt-in
+DIAGNOSIS_AI_ENABLED = _env_bool("ATP_LLM_ENABLE_DIAGNOSE", False)
 DIAGNOSIS_MAX_FINDINGS = 100              # cap on findings per diagnosis run
 DIAGNOSIS_MAX_TRACEBACK_BYTES = 32_768     # truncate stored tracebacks to this
+
+# --- AI-assisted diagnosis limits (Milestone 17-C2) --------------------------
+# DIAGNOSE_AI_MAX_FINDINGS: cap on deterministic findings forwarded to the
+#   provider as context. Keeps prompts bounded and relevant; the deterministic
+#   result itself is unaffected.
+DIAGNOSE_AI_MAX_FINDINGS = 10
 
 # --- Test improvement limits (Milestone 8) -----------------------------------
 IMPROVE_AI_ENABLED = False                # local/private AI improvement is opt-in
 IMPROVE_MAX_CHANGES = 100                 # cap on improvement changes per run
 IMPROVE_MAX_TEST_FILES = 1_000            # cap on generated test files improved
 IMPROVE_MAX_TEST_BYTES = 512 * 1024       # per improved file byte limit (512 KiB)
+
+# --- Local inference layer (Milestone 17-A: interface only) ------------------
+# Master switch, provider selection, and bounded per-call timeout for the
+# provider-independent inference interface (app/agents/llm.py). M17-A ships
+# no backend: enabling these without a registered backend fails safe through
+# the existing deterministic fallbacks. Model loading and GPU inference arrive
+# in M17-B as a separate sidecar process, never inside the API worker.
+LLM_ENABLED = _env_bool("ATP_LLM_ENABLED", False)
+LLM_PROVIDER = _env_str("ATP_LLM_PROVIDER", "none")
+LLM_TIMEOUT_SECONDS = _env_int("ATP_LLM_TIMEOUT_SECONDS", 60, minimum=1, maximum=600)
+
+# --- Local inference runtime (Milestone 17-B: sidecar only) ------------------
+# Address, model identity, and bounds for the M17-B sidecar provider
+# (app/inference/ollama_backend.py). The runtime is a separate OS process
+# (never the API worker); the backend talks to it over loopback HTTP only.
+# Inference stays disabled unless ATP_LLM_ENABLED is true AND ATP_LLM_PROVIDER
+# names a registered backend. No model is downloaded or loaded by this repo.
+LLM_ENDPOINT = _env_str("ATP_LLM_ENDPOINT", "http://127.0.0.1:11434")
+LLM_MODEL = _env_str("ATP_LLM_MODEL", "qwen2.5-coder:7b")
+LLM_CONNECT_TIMEOUT_SECONDS = _env_int(
+    "ATP_LLM_CONNECT_TIMEOUT_SECONDS", 5, minimum=1, maximum=60
+)
+LLM_MIN_VRAM_MB = _env_int("ATP_LLM_MIN_VRAM_MB", 4096, minimum=0, maximum=131072)
+LLM_MAX_PROMPT_CHARS = _env_int(
+    "ATP_LLM_MAX_PROMPT_CHARS", 12000, minimum=1024, maximum=100000
+)
+
+# --- AI-assisted test generation (Milestone 17-C1: additive only) -----------
+# Stage flag for AI-suggested test specs, overridable via
+# ATP_LLM_ENABLE_GENERATE (default off): effective only together with
+# ATP_LLM_ENABLED. AI specs
+# are validated, grounded in the codemap, capped, and rendered with the
+# deterministic renderer into separate test_ai_*.py files; raw model text is
+# never written and never executed.
+GENERATE_AI_ENABLED = _env_bool("ATP_LLM_ENABLE_GENERATE", False)
+DISCOVER_AI_ENABLED = _env_bool("ATP_LLM_ENABLE_DISCOVER", False)
+GENERATE_AI_MAX_SPECS = 50                # cap on AI specs rendered per run
+GENERATE_AI_MAX_BODY_CHARS = 4000         # cap on one AI test body (chars)
+# --- AI test-body grammar bounds (F1 expanded grammar) -----------------------
+# All enforced in the validator (fail-closed); the sandbox timeout/memory
+# caps remain the backstop. Bodies are small test functions: a 10-line body
+# is roughly 60-100 AST nodes.
+GENERATE_AI_MAX_BODY_NODES = 500         # cap on AST nodes per test body
+GENERATE_AI_MAX_NESTING_DEPTH = 3        # cap on control-structure nesting
+GENERATE_AI_MAX_LOOP_ITERATIONS = 100    # cap on static iterations per loop
+GENERATE_AI_MAX_COLLECTION_LEN = 100     # cap on literal collection length
+GENERATE_AI_MAX_STRING_CHARS = 1000      # cap on one string literal (chars)
+# --- AI provider context evidence (F2 accuracy) -----------------------------
+# The suggest-tests context may carry a bounded source snippet per planned
+# target so oracles are derived from visible semantics instead of guessed
+# from names. Snippets are evidence only: model output stays untrusted and
+# faces the unchanged AST validator, renderer gates, and sandbox.
+GENERATE_AI_MAX_SOURCE_CHARS_PER_TARGET = 2000  # cap on snippet chars/target
+# --- AI provider context evidence, continued (F3 robustness) ---------------
+# Total evidence budget across all targets in one suggest-tests call: the
+# transport truncates the prompt at LLM_MAX_PROMPT_CHARS, so evidence must
+# fit well under it instead of relying on mid-JSON truncation.
+GENERATE_AI_MAX_CONTEXT_EVIDENCE_CHARS = 8000  # cap on all snippets/call
+# Deterministic boundary-input hints per target (below/at/above comparison
+# thresholds found in the shown source). Small enough to quote verbatim.
+GENERATE_AI_MAX_BOUNDARY_HINTS = 9  # cap on boundary_hints entries/target
 
 # --- Autonomous pipeline improvement loop ------------------------------------
 # AUTO_IMPROVEMENT_MAX_ROUNDS: maximum Improve -> Execute -> Diagnose rounds the
@@ -178,12 +262,66 @@ IMPROVE_MAX_TEST_BYTES = 512 * 1024       # per improved file byte limit (512 Ki
 AUTO_IMPROVEMENT_MAX_ROUNDS = 3
 AUTO_IMPROVEMENT_MAX_ROUNDS_HARD_MAX = 10
 
+# --- Autonomous pipeline repair loop -----------------------------------------
+# AUTO_REPAIR_MAX_ROUNDS: maximum applied-repair rounds per pipeline run,
+# overridable via ATP_AUTO_REPAIR_MAX_ROUNDS (integer 1..hard-max, validated at
+# import). A new round starts only after a repair was applied AND sandbox final
+# validation still reports failing tests, the failing-test set changed, and
+# actionable failures remain. The default of 20 lets a project with several
+# independent defects reach every evidence-supported candidate instead of
+# stopping after the first few (the previous default of 3 could exhaust the
+# budget before a lower-confidence candidate was ever attempted). Hard-capped
+# at AUTO_REPAIR_MAX_ROUNDS_HARD_MAX so configuration can never create an
+# effectively unlimited loop; without progress (identical failing set) the
+# loop still stops early regardless of remaining rounds.
+AUTO_REPAIR_MAX_ROUNDS = _env_int(
+    "ATP_AUTO_REPAIR_MAX_ROUNDS", 20, minimum=1,
+    maximum=50)
+AUTO_REPAIR_MAX_ROUNDS_HARD_MAX = 50
+
 # --- Source repair limits (Milestone 11) -------------------------------------
 # REPAIR_MAX_ATTEMPTS: maximum distinct evidence-supported candidates validated
-#   per repair run. The loop stops immediately on a pass and never exceeds this.
+#   per repair run, overridable via ATP_REPAIR_MAX_ATTEMPTS (integer 1..hard-max,
+#   validated at import). Phase 5A validates the whole slice even after an
+#   earlier pass, so a higher limit lets independent defects combine into one
+#   fully re-validated batch; it never weakens a gate.
 #   Bounds: hard-capped at REPAIR_MAX_ATTEMPTS_HARD_MAX by the service.
-REPAIR_MAX_ATTEMPTS = 3
+# REPAIR_MAX_WORKERS: concurrent candidate validations (each in its own
+#   isolated workspace AND its own uniquely-named container). 1 validates the
+#   slice lazily in pool order; higher values validate it concurrently and
+#   collect results in pool order. Either way every completed attempt is
+#   recorded and the first passer leads batch composition.
+# REPAIR_MAX_BATCH_SIZE: maximum candidates combined into one isolated
+#   batch-validation run. Batches with overlapping source edits are refused.
+REPAIR_MAX_WORKERS = _env_int(
+    "ATP_REPAIR_MAX_WORKERS", 1, minimum=1, maximum=8)
+REPAIR_MAX_BATCH_SIZE = _env_int(
+    "ATP_REPAIR_MAX_BATCH_SIZE", 4, minimum=1, maximum=8)
+REPAIR_MAX_ATTEMPTS = _env_int(
+    "ATP_REPAIR_MAX_ATTEMPTS", 3, minimum=1, maximum=10)
 REPAIR_MAX_ATTEMPTS_HARD_MAX = 10
+
+# --- AI-assisted repair limits (Milestone 17-C3) ------------------------------
+# Stage flag for AI-suggested repair candidates, overridable via
+# ATP_LLM_ENABLE_REPAIR (default off): effective only together with
+# ATP_LLM_ENABLED. Accepted candidates join the deterministic pool and face
+# the identical isolated validation, approval, and final-validation gates.
+REPAIR_AI_ENABLED = _env_bool("ATP_LLM_ENABLE_REPAIR", False)
+REPAIR_AI_MAX_CANDIDATES = 3              # cap on AI candidates per repair run
+REPAIR_AI_MAX_PATCH_CHARS = 2000          # cap on one before/after patch text
+
+# --- Provenance-aware trusted policy gate (Design 02 §3.2/§6.1) --------------
+# REPAIR_TRUSTED_POLICY: enables Strategy C (file-scoped, provenance-aware
+# candidate decisions), overridable via ATP_REPAIR_TRUSTED_POLICY (default
+# off). Off: Strategy A / bare-name rules are the only decision path and
+# persisted artifacts are byte-identical to before (no provenance reads, no
+# file-scoped parsing, no acknowledgement states). On: a candidate is decided
+# by the §3.2 truth table only when the P4-P6 file-scoped evidence is complete
+# and content-bound; incomplete/stale/ambiguous evidence falls back to
+# Strategy A. Generated-test regressions become recorded diagnostics that
+# require a server-enforced acknowledgement before approval; trusted
+# regressions always reject and no gate is weakened.
+REPAIR_TRUSTED_POLICY = _env_bool("ATP_REPAIR_TRUSTED_POLICY", False)
 
 # --- Evaluation limits (Milestone 10) ----------------------------------------
 # Each setting: name / purpose / safe default / bounds.

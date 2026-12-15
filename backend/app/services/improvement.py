@@ -232,7 +232,10 @@ def _param_values(fn: SourceFunction, spec) -> list[str] | None:
 
     Uses only the TestPlan's explicit edge-case evidence for that target.
     Returns None if any parameter lacks plan-pinned evidence, meaning the
-    improver has no right to construct the call.
+    improver has no right to construct the call. A call whose arguments are
+    ALL `None` is also refused: it exercises nothing beyond the smoke test
+    that already exists and would fabricate a call the evidence never
+    supported. Zero-argument functions keep their deterministic call.
     """
     if spec is None or not getattr(spec, "edge_cases", None):
         return None
@@ -246,6 +249,8 @@ def _param_values(fn: SourceFunction, spec) -> list[str] | None:
         if value is None:
             return None
         values.append(value)
+    if values and all(v == "None" for v in values):
+        return None
     return values
 
 

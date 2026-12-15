@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 
 import json
 
+import pytest
+
 from app.core import config
 from app.models.execution import (
     STATUS_PASSED,
@@ -17,8 +19,13 @@ from app.models.execution import (
     TestExecutionResult,
 )
 from app.models.pipeline import (
+    PIPELINE_BLOCKED,
+    PIPELINE_COMPLETED,
+    PIPELINE_FAILED,
+    PIPELINE_REJECTED,
     PIPELINE_RUNNING,
     PIPELINE_UNAVAILABLE,
+    PIPELINE_WAITING_APPROVAL,
     PIPELINE_WAITING_USER,
     PipelineState,
     StageRecord,
@@ -210,6 +217,180 @@ def test_corrupt_repair_never_completes_approve_gate(_workspace):
 
 
 # ---------------------------------------------------------------------------
+# P5G — interrupted final validation: applied source, validation-only resume
+# ---------------------------------------------------------------------------
+
+def _applied_unvalidated_repair(ws, pid):
+    from app.models.repair import FinalValidation, RepairResult
+
+    repair = RepairResult(
+        project_id=pid, created_at=_now(), status="applied",
+        approval_state="approved", application_state="applied",
+        final_validation=FinalValidation(
+            status="unavailable",
+            reason="interrupted before the validation outcome was recorded"),
+    )
+    ingestion.save_repair(ws, repair.model_dump_json())
+    return repair
+
+
+def test_approve_stage_maps_applied_unavailable_to_unavailable(
+    _workspace, monkeypatch
+):
+    """Applied with no recorded outcome must surface as UNAVAILABLE so the
+    stage is resumable — never wedged forever as a completed approve."""
+    pid = _mk_project(_workspace)
+    _applied_unvalidated_repair(_workspace, pid)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("Docker unavailable")
+
+    monkeypatch.setattr("app.execution.runner.execute_tests", boom)
+    status, _, reason, _ = pl._exec_approve(_workspace, pid)
+    assert status == pl.STAGE_UNAVAILABLE
+    assert "final_validation=unavailable" in reason
+
+
+def test_resume_after_unavailable_approve_reruns_validation_only(
+    _workspace, monkeypatch
+):
+    pid = _mk_project(_workspace)
+    _applied_unvalidated_repair(_workspace, pid)
+    source_f = _workspace / pid / "source" / "app.py"
+    before = source_f.read_text(encoding="utf-8")
+    state = PipelineState(
+        project_id=pid, pipeline_id="pipe", current_stage="approve",
+        overall_status=PIPELINE_UNAVAILABLE,
+    )
+    state.stage_history.append(StageRecord(
+        stage="approve", status=pl.STAGE_UNAVAILABLE,
+        start_time=_now(), end_time=_now(),
+        reason="approval status=applied, final_validation=unavailable",
+    ))
+    ingestion.save_pipeline(_workspace, state.model_dump_json())
+
+    calls = {"n": 0}
+
+    def passing(*args, **kwargs):
+        calls["n"] += 1
+        return TestExecutionResult(
+            project_id=pid, overall_status=STATUS_PASSED,
+            summary=ExecutionSummary(
+                total_files=1, total_test_functions=1, passed=1,
+                failed=0, errors=0))
+
+    monkeypatch.setattr("app.execution.runner.execute_tests", passing)
+    resumed = pl.resume_pipeline(pid, _workspace)
+
+    assert calls["n"] == 1  # validation re-run, nothing re-applied
+    approves = [h for h in resumed.stage_history if h.stage == "approve"]
+    assert len(approves) == 2
+    assert approves[-1].status == pl.STAGE_APPROVED
+    assert resumed.overall_status == PIPELINE_COMPLETED
+    # The source was never touched by the validation-only retry.
+    assert source_f.read_text(encoding="utf-8") == before
+    from app.models.repair import RepairResult
+
+    repair = RepairResult.model_validate_json(
+        ingestion.read_repair(_workspace, pid))
+    assert repair.application_state == "applied"
+    assert repair.final_validation.status == "passed"
+
+
+# ---------------------------------------------------------------------------
+# C1 — legacy pre-5G state: approve/APPROVED + recorded validation unavailable
+# ---------------------------------------------------------------------------
+
+def _legacy_approved_unavailable_state(ws, pid):
+    """The pre-5G persisted pair: the approve stage is APPROVED while the
+    recorded final validation is unavailable (a pre-5G finalize crash could
+    persist exactly this). Resume previously made no progress on it."""
+    _applied_unvalidated_repair(ws, pid)
+    state = PipelineState(
+        project_id=pid, pipeline_id="pipe", current_stage="applied",
+        overall_status=PIPELINE_UNAVAILABLE,
+        reason="Repair applied but final validation is unavailable.",
+    )
+    state.stage_history.append(StageRecord(
+        stage="approve", status=pl.STAGE_APPROVED,
+        start_time=_now(), end_time=_now(),
+        reason="approval status=applied, final_validation=unavailable",
+    ))
+    state.completed_stages.append("approve")
+    ingestion.save_pipeline(ws, state.model_dump_json())
+    return state
+
+
+def test_resume_recovers_legacy_approved_unavailable_state(
+    _workspace, monkeypatch
+):
+    pid = _mk_project(_workspace)
+    _legacy_approved_unavailable_state(_workspace, pid)
+    source_f = _workspace / pid / "source" / "app.py"
+    before = source_f.read_text(encoding="utf-8")
+
+    calls = {"n": 0}
+
+    def passing(*args, **kwargs):
+        calls["n"] += 1
+        return TestExecutionResult(
+            project_id=pid, overall_status=STATUS_PASSED,
+            summary=ExecutionSummary(
+                total_files=1, total_test_functions=1, passed=1,
+                failed=0, errors=0))
+
+    monkeypatch.setattr("app.execution.runner.execute_tests", passing)
+    resumed = pl.resume_pipeline(pid, _workspace)
+
+    assert calls["n"] == 1  # validation-only retry, never a re-apply
+    approves = [h for h in resumed.stage_history if h.stage == "approve"]
+    assert len(approves) == 2
+    assert approves[-1].status == pl.STAGE_APPROVED
+    assert resumed.overall_status == PIPELINE_COMPLETED
+    # The already-applied source was not touched by the retry.
+    assert source_f.read_text(encoding="utf-8") == before
+    from app.models.repair import RepairResult
+
+    repair = RepairResult.model_validate_json(
+        ingestion.read_repair(_workspace, pid))
+    assert repair.application_state == "applied"
+    assert repair.final_validation.status == "passed"
+
+
+def test_resume_legacy_state_unavailable_validation_stays_safely_unavailable(
+    _workspace, monkeypatch
+):
+    pid = _mk_project(_workspace)
+    _legacy_approved_unavailable_state(_workspace, pid)
+    source_f = _workspace / pid / "source" / "app.py"
+    before = source_f.read_text(encoding="utf-8")
+
+    calls = {"n": 0}
+
+    def boom(*args, **kwargs):
+        calls["n"] += 1
+        raise RuntimeError("Docker unavailable")
+
+    monkeypatch.setattr("app.execution.runner.execute_tests", boom)
+    first = pl.resume_pipeline(pid, _workspace)
+    assert calls["n"] == 1
+    assert first.overall_status == PIPELINE_UNAVAILABLE
+
+    # Exactly one validation attempt per user-triggered resume: an unavailable
+    # outcome is reported, never retried in a loop, and never re-applies.
+    second = pl.resume_pipeline(pid, _workspace)
+    assert calls["n"] == 2
+    assert second.overall_status == PIPELINE_UNAVAILABLE
+    assert source_f.read_text(encoding="utf-8") == before
+    from app.models.repair import RepairResult
+
+    repair = RepairResult.model_validate_json(
+        ingestion.read_repair(_workspace, pid))
+    assert repair.application_state == "applied"
+    assert repair.final_validation.status == "unavailable"
+
+
+# ---------------------------------------------------------------------------
 # P1 + O4 — stuck pipeline detection and deterministic recovery
 # ---------------------------------------------------------------------------
 
@@ -263,6 +444,66 @@ def test_waiting_gate_never_recovered(_workspace):
     state.updated_at = _old()
     assert pl._recover_if_stuck(state, _workspace) is False
     assert state.overall_status == PIPELINE_WAITING_USER
+
+
+@pytest.mark.parametrize("status", [
+    PIPELINE_COMPLETED, PIPELINE_REJECTED, PIPELINE_BLOCKED, PIPELINE_FAILED,
+    PIPELINE_UNAVAILABLE, PIPELINE_WAITING_USER, PIPELINE_WAITING_APPROVAL,
+])
+def test_terminal_and_waiting_states_never_recovered(status, _workspace):
+    """Only a stale `running` state is recoverable; every terminal or waiting
+    state is left untouched even with long-abandoned timestamps."""
+    pid = _mk_project(_workspace)
+    old_ts = _old()
+    state = PipelineState(
+        project_id=pid, pipeline_id="pipe", current_stage="anything",
+        overall_status=status, stage_started_at=old_ts, updated_at=old_ts,
+        reason="original reason",
+    )
+    assert pl._recover_if_stuck(state, _workspace) is False
+    assert state.overall_status == status
+    assert state.reason == "original reason"
+    assert state.stage_started_at == old_ts
+
+
+def test_stale_boundary_exactly_at_timeout_is_not_stale(_workspace):
+    pid = _mk_project(_workspace)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    timeout = config.PIPELINE_STUCK_TIMEOUT_SECONDS
+    state = PipelineState(
+        project_id=pid, pipeline_id="pipe", current_stage="profiling",
+        overall_status=PIPELINE_RUNNING, stage_started_at=t0, updated_at=t0,
+    )
+    # The staleness threshold is strictly greater-than: exactly at the timeout
+    # the pipeline is not yet considered abandoned.
+    assert pl._stale(state, t0 + timedelta(seconds=timeout)) is False
+    assert pl._stale(state, t0 + timedelta(seconds=timeout + 1)) is True
+    # The heartbeat is the NEWER of the stage start and the last update.
+    state.stage_started_at = t0 + timedelta(seconds=timeout)
+    assert pl._stale(state, t0 + timedelta(seconds=timeout + 1)) is False
+
+
+def test_mark_unavailable_preserves_existing_unavailable_state(_workspace):
+    pid = _mk_project(_workspace)
+    first = pl.mark_pipeline_unavailable(pid, _workspace, reason="first failure reason")
+    assert first.overall_status == PIPELINE_UNAVAILABLE
+    assert first.reason == "first failure reason"
+    again = pl.mark_pipeline_unavailable(pid, _workspace, reason="second failure reason")
+    assert again.overall_status == PIPELINE_UNAVAILABLE
+    assert again.reason == "first failure reason"
+
+
+def test_mark_unavailable_updates_non_unavailable_state(_workspace):
+    pid = _mk_project(_workspace)
+    state = PipelineState(
+        project_id=pid, pipeline_id="pipe", current_stage="awaiting_retest_decision",
+        overall_status=PIPELINE_WAITING_USER, reason="waiting",
+    )
+    ingestion.save_pipeline(_workspace, state.model_dump_json())
+    updated = pl.mark_pipeline_unavailable(pid, _workspace, reason="auto-start crashed")
+    assert updated.overall_status == PIPELINE_UNAVAILABLE
+    assert updated.reason == "auto-start crashed"
+    assert updated.stage_started_at is None
 
 
 def test_resume_recovery_reruns_interrupted_stage(monkeypatch, _workspace):

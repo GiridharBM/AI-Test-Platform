@@ -55,7 +55,8 @@ def _real_pytest_run(files, cwd_root=None):
                "-p", "no:cacheprovider", "-p", "no:randomly"]
         res = subprocess.run(
             cmd, capture_output=True, cwd=str(root), timeout=120,
-            env={**os.environ, "PYTHONPATH": str(root)},
+            env={**os.environ, "PYTHONPATH": str(root),
+                 "NO_COLOR": "1", "FORCE_COLOR": "0"},
         )
         return res.returncode, res.stdout.decode(errors="replace"), res.stderr.decode(errors="replace")
     finally:
@@ -74,7 +75,8 @@ def _host_pytest_backed_double(pid, source_root, test_dir, entrypoint, args,
     res = subprocess.run(
         [sys.executable, "-m", "pytest", *args, "-p", "no:randomly"],
         capture_output=True, cwd=str(test_dir), timeout=120,
-        env={**os.environ, "PYTHONPATH": str(source_root)},
+        env={**os.environ, "PYTHONPATH": str(source_root),
+             "NO_COLOR": "1", "FORCE_COLOR": "0"},
     )
     return SandboxCommandResult(
         returncode=res.returncode,
@@ -128,6 +130,14 @@ class TestClassifyMutantReturncodes:
 
     def test_rc1_with_failed_line_killed(self):
         out = "tests/test_app.py::test_add FAILED [100%]\n1 failed in 0.1s\n"
+        s, r = mut.classify_mutant(out, False, returncode=1)
+        assert s == MUTANT_KILLED
+
+    def test_ansi_colored_failed_line_still_killed(self):
+        out = (
+            "\x1b[31mtests/test_app.py::test_add FAILED\x1b[0m [100%]\n"
+            "\x1b[31m1 failed\x1b[0m in 0.1s\n"
+        )
         s, r = mut.classify_mutant(out, False, returncode=1)
         assert s == MUTANT_KILLED
 

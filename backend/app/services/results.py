@@ -97,11 +97,13 @@ def build_results_digest(
             f"Unreadable artifacts (corrupt), reported as unavailable: {', '.join(corrupt)}."
         )
 
-    _apply_execution(digest, execution)
-    _apply_diagnosis(digest, diagnosis, execution)
+    effective = _effective_execution(repair, execution)
+    _apply_execution(digest, effective)
+    _apply_diagnosis(digest, diagnosis, effective)
     _apply_improvement(digest, improvement)
     _apply_retest(digest, retest)
     _apply_repair(digest, repair)
+    _apply_classification(digest, effective)
     _apply_evaluation(digest, evaluation)
     _derive_verdict(digest, execution, retest, repair, corrupt)
 
@@ -208,6 +210,80 @@ def _apply_execution(digest: ResultsDigest, execution) -> None:
     )
     if not execution.file_results:
         digest.warnings.extend(execution.warnings)
+
+
+def _effective_execution(repair, execution):
+    """Execution evidence that reflects the latest applied state.
+
+    When a repair was applied and its final validation recorded an execution
+    result, that run is the effective evidence (counters must agree with the
+    pipeline's final validation). Unreadable or missing final-validation
+    evidence never replaces the initial execution artifact.
+    """
+    if repair is None or repair.application_state != APPLICATION_APPLIED:
+        return execution
+    fv = repair.final_validation
+    if fv is None or fv.status != FINAL_VALIDATION_PASSED or fv.execution_result is None:
+        return execution
+    from app.models.execution import TestExecutionResult
+    try:
+        return TestExecutionResult.model_validate(fv.execution_result)
+    except Exception:
+        return execution
+
+
+def _classify_failure(kinds: dict, name: str) -> str:
+    kind = kinds.get(name)
+    if kind is None and "[" in name:
+        kind = kinds.get(name.split("[", 1)[0])
+    return kind or ""
+
+
+def _apply_classification(digest: ResultsDigest, execution) -> None:
+    """Split failing tests by source strength on the effective execution.
+
+    Tolerated failures (incomplete scaffolds / non-behavioral smoke calls in
+    generated files) are surfaced on the digest and never counted as
+    passing; user-authored contract tests are never tolerated.
+    """
+    if execution is None or digest.test_counts is None:
+        return
+    from app.services.test_classification import (
+        KIND_INCOMPLETE_SCAFFOLD,
+        KIND_NON_BEHAVIORAL,
+    )
+
+    counts = digest.test_counts
+    counts.collection_errors = len(execution.collection_errors)
+    kinds = execution.test_kinds or {}
+    tolerated: list[str] = []
+    for file_result in execution.file_results:
+        user_file = Path(file_result.file_path).name.startswith("user_test_")
+        for row in file_result.test_functions:
+            if row.status not in (STATUS_FAILED, STATUS_ERROR):
+                continue
+            if user_file:
+                counts.user_authored_failed += 1
+                continue
+            kind = _classify_failure(kinds, row.test_function)
+            if kind == KIND_INCOMPLETE_SCAFFOLD:
+                counts.failed_incomplete_scaffold += 1
+                tolerated.append(row.test_function)
+            elif kind == KIND_NON_BEHAVIORAL:
+                counts.failed_non_behavioral += 1
+                tolerated.append(row.test_function)
+            else:
+                counts.failed_behavioral += 1
+    if tolerated:
+        if len(tolerated) > 100:
+            tolerated = tolerated[:100]
+            digest.warnings.append("Tolerated-failure list truncated to 100 entries.")
+        digest.tolerated_failures = sorted(set(tolerated))
+        digest.warnings.append(
+            f"{len(digest.tolerated_failures)} failing test(s) are incomplete "
+            "scaffolds or non-behavioral smoke calls; they are not counted as "
+            "passing."
+        )
 
 
 def _apply_diagnosis(digest: ResultsDigest, diagnosis, execution) -> None:
@@ -339,6 +415,18 @@ def _derive_verdict(digest: ResultsDigest, execution, retest, repair, corrupt) -
             and repair.final_validation is not None
             and repair.final_validation.status == FINAL_VALIDATION_PASSED
         ):
+            counts = digest.test_counts
+            blocking = 0
+            if counts is not None:
+                blocking = counts.failed_behavioral + counts.user_authored_failed
+            if blocking > 0:
+                digest.overall_verdict = DIGEST_VERDICT_FAILED
+                digest.reason = (
+                    "Source repair applied but "
+                    f"{blocking} behavioral or user-authored test(s) still "
+                    "fail in final validation."
+                )
+                return
             digest.overall_verdict = DIGEST_VERDICT_PASSED
             digest.reason = (
                 "Source repair applied and final validation passed."

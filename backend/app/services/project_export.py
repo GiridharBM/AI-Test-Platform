@@ -115,6 +115,12 @@ def build_project_zip(
         "exported_at_utc": datetime.now(timezone.utc).isoformat(),
         "pipeline_overall_status": pipe.overall_status,
         "repair_application_state": repair_application_state,
+        # Test-outcome accuracy: exports must not imply full validation.
+        # States persisted before these fields existed report False
+        # (outcome unknown for legacy runs); current pipelines set the
+        # value explicitly at every terminal transition.
+        "all_tests_passed": bool(getattr(pipe, "all_tests_passed", False)),
+        "stopping_reason": getattr(pipe, "stopping_reason", "") or "",
     }
 
     filename = f"{project_id}-export.zip"

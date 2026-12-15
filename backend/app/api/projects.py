@@ -6,6 +6,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from app.core import config
@@ -314,11 +315,12 @@ def repair_project(project_id: str):
     """Generate and validate bounded source repair candidates (M11).
 
     Consumes the M7 diagnosis, M3 CodeMap, M4 TestPlan and M9 re-test result.
-    Validates each evidence-supported candidate ONLY inside an isolated repair
-    workspace using the existing M6 Docker runner, stopping at the first pass
-    (or after REPAIR_MAX_ATTEMPTS). NEVER modifies the original source here;
-    a passing candidate is returned as `validated_pending_approval` awaiting
-    explicit human approval via /approve.
+    Validates the configured evidence-supported candidate slice ONLY inside
+    isolated repair workspaces using the existing M6 Docker runner, collecting
+    independently passing candidates and selecting a compatible batch where
+    possible; the combined batch is revalidated before approval. NEVER modifies
+    the original source here. Validation does not itself authorize or apply a
+    repair; validated candidate(s) await explicit human approval via /approve.
 
     Orchestrator-aware: when the project has pipeline state this is the
     ``awaiting_repair_decision`` gate action. It runs the identical bounded
@@ -364,16 +366,25 @@ def repair_approve(project_id: str):
     approval business logic via the pipeline (enforcing the gate and advancing
     the state machine) and returns the resulting PipelineState. Without
     pipeline state the legacy standalone M11 behaviour is unchanged.
+
+    Corrupt (unreadable) persisted repair evidence returns 409 — never an
+    uncontrolled 500 and never any source modification.
     """
     ingestion.read_meta(config.WORKSPACE_DIR, project_id)
 
     if ingestion.read_pipeline(config.WORKSPACE_DIR, project_id) is not None:
         from app.services import pipeline as pipeline_service
+        from app.services.repair import (
+            RepairAcknowledgementError,
+            RepairEvidenceCorruptError,
+        )
 
         try:
             return pipeline_service.decide_approve(project_id)
         except pipeline_service.PipelineGateError as exc:
             raise _pipeline_gate_error(exc)
+        except (RepairAcknowledgementError, RepairEvidenceCorruptError) as exc:
+            raise _acknowledgement_conflict(exc)
 
     if ingestion.read_repair(config.WORKSPACE_DIR, project_id) is None:
         raise HTTPException(
@@ -381,9 +392,49 @@ def repair_approve(project_id: str):
             detail="No repair result. Run /repair first.",
         )
 
-    from app.services.repair import approve_repair as run_approve
+    from app.services.repair import (
+        RepairAcknowledgementError,
+        RepairEvidenceCorruptError,
+        approve_repair as run_approve,
+    )
 
-    return run_approve(project_id)
+    try:
+        return run_approve(project_id)
+    except RepairEvidenceCorruptError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RepairAcknowledgementError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"{exc.reason}: {exc}"
+        ) from exc
+
+
+@router.post("/{project_id}/repair/acknowledge")
+def repair_acknowledge(project_id: str, body: AcknowledgeRequest):
+    """Record a server-validated acknowledgement for a pending repair.
+
+    The body digest is a confirmation token echoed from the artifact: it is
+    never trusted as content, and the server recomputes the evidence digest
+    from the persisted result under the per-project lock. Missing, replayed,
+    stale, or unnecessary digests return 409; the candidate and approval
+    state are never consumed by a refusal.
+    """
+    ingestion.read_meta(config.WORKSPACE_DIR, project_id)
+    _require_confirmed(body)
+
+    from app.services.repair import (
+        RepairAcknowledgementError,
+        RepairEvidenceCorruptError,
+        acknowledge_repair as run_acknowledge,
+    )
+
+    try:
+        return run_acknowledge(project_id, body.digest)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=422, detail="No repair result. Run /repair first."
+        ) from exc
+    except (RepairAcknowledgementError, RepairEvidenceCorruptError) as exc:
+        raise _acknowledgement_conflict(exc)
 
 
 def _read_python_files(root: Path) -> list[tuple[str, str]]:
@@ -414,6 +465,38 @@ def _read_python_files(root: Path) -> list[tuple[str, str]]:
 
 
 def _pipeline_gate_error(exc: pipeline_service.PipelineGateError) -> HTTPException:
+    return HTTPException(status_code=409, detail=str(exc))
+
+
+class AcknowledgeRequest(BaseModel):
+    """Acknowledgement confirmation token (Design 02 §2.4).
+
+    ``digest`` is the artifact's ``required_digest`` echoed back as a
+    confirmation token; it is never trusted as content. ``confirm`` must be
+    true — an explicit human confirmation is required server-side.
+    """
+
+    digest: str = ""
+    confirm: bool = False
+
+
+def _require_confirmed(body: AcknowledgeRequest) -> None:
+    if not body.confirm:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "acknowledgement_not_confirmed: set confirm=true to record an "
+                "explicit acknowledgement."
+            ),
+        )
+
+
+def _acknowledgement_conflict(exc: Exception) -> HTTPException:
+    """Map repair acknowledgement/corrupt-evidence refusals to 409."""
+    from app.services.repair import RepairAcknowledgementError
+
+    if isinstance(exc, RepairAcknowledgementError):
+        return HTTPException(status_code=409, detail=f"{exc.reason}: {exc}")
     return HTTPException(status_code=409, detail=str(exc))
 
 
@@ -516,13 +599,45 @@ def pipeline_skip_repair(project_id: str):
 def pipeline_approve(project_id: str):
     """Explicit USER APPROVAL: apply the exact validated M11 candidate.
 
-    Only permitted at `awaiting_repair_approval`. Runs final validation after
-    applying; source is never modified without this approval.
+    Only permitted at `awaiting_repair_approval`. A pending acknowledgement
+    requirement (generated-test diagnostics) refuses with 409 and leaves the
+    pipeline state untouched. Runs final validation after applying; source is
+    never modified without this approval.
     """
+    from app.services.repair import (
+        RepairAcknowledgementError,
+        RepairEvidenceCorruptError,
+    )
+
     try:
         return pipeline_service.decide_approve(project_id)
     except pipeline_service.PipelineGateError as exc:
         raise _pipeline_gate_error(exc)
+    except (RepairAcknowledgementError, RepairEvidenceCorruptError) as exc:
+        raise _acknowledgement_conflict(exc)
+
+
+@router.post("/{project_id}/pipeline/acknowledge", response_model=PipelineState)
+def pipeline_acknowledge(project_id: str, body: AcknowledgeRequest):
+    """Explicit USER ACKNOWLEDGEMENT of generated-test diagnostics (M11).
+
+    Only permitted at `awaiting_repair_approval`; records the
+    acknowledgement on the pending repair artifact without advancing the
+    pipeline. Refusals return 409 and leave both the artifact and the
+    pipeline state unchanged.
+    """
+    _require_confirmed(body)
+    from app.services.repair import (
+        RepairAcknowledgementError,
+        RepairEvidenceCorruptError,
+    )
+
+    try:
+        return pipeline_service.decide_acknowledge(project_id, body.digest)
+    except pipeline_service.PipelineGateError as exc:
+        raise _pipeline_gate_error(exc)
+    except (RepairAcknowledgementError, RepairEvidenceCorruptError) as exc:
+        raise _acknowledgement_conflict(exc)
 
 
 @router.post("/{project_id}/pipeline/reject", response_model=PipelineState)

@@ -107,21 +107,21 @@ export function PipelineActions({ projectId, state }: PipelineActionsProps) {
             className={
               PRIMARY_ACTIONS.has(action)
                 ? 'rounded-md bg-amber-600 px-3 py-1.5 text-sm font-medium text-slate-950 hover:bg-amber-500 disabled:opacity-50'
-                : 'rounded-md border border-slate-600 bg-slate-800 px-3 py-1.5 text-sm text-white hover:bg-slate-700 disabled:opacity-50'
+                : 'rounded-md border border-slate-300 bg-field px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50'
             }
           >
             {actionLabel(action)}
           </button>
         ))}
         {mutation.isPending && (
-          <span role="status" className="self-center text-xs text-slate-300">
+          <span role="status" className="self-center text-xs text-slate-600">
             Working…
           </span>
         )}
       </div>
 
       {mutation.isError && mutation.error !== null && (
-        <p role="alert" className="mt-3 text-sm text-red-300">
+        <p role="alert" className="mt-3 text-sm text-red-700">
           Action failed: {apiErrorMessage(mutation.error)}
         </p>
       )}
@@ -132,23 +132,23 @@ export function PipelineActions({ projectId, state }: PipelineActionsProps) {
           aria-modal="true"
           aria-labelledby="confirmation-dialog-title"
           onKeyDown={trapFocus}
-          className="fixed inset-0 z-10 flex items-center justify-center bg-slate-950/70 p-4"
+          className="fixed inset-0 z-10 flex items-center justify-center bg-ink/50 p-4"
         >
-          <div className="w-full max-w-md rounded-lg border border-slate-700 bg-slate-900 p-5">
+          <div className="w-full max-w-md rounded-lg border border-linestrong bg-surface p-5">
             <h3
               id="confirmation-dialog-title"
-              className="text-base font-semibold text-white"
+              className="text-base font-semibold text-ink"
             >
               {confirmation.title}
             </h3>
-            <p className="mt-2 text-sm text-slate-300">{confirmation.body}</p>
+            <p className="mt-2 text-sm text-slate-700">{confirmation.body}</p>
             <div className="mt-4 flex justify-end gap-2">
               <button
                 ref={cancelRef}
                 type="button"
                 onClick={() => setConfirmingAction(null)}
                 disabled={mutation.isPending}
-                className="rounded-md border border-slate-600 bg-slate-800 px-3 py-1.5 text-sm text-white hover:bg-slate-700 disabled:opacity-50"
+                className="rounded-md border border-slate-300 bg-field px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50"
               >
                 Cancel
               </button>

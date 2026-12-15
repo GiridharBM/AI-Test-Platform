@@ -7,7 +7,7 @@ A privacy-preserving, GPU-accelcelerated autonomous GenAI platform for automated
 > **Milestone 16 — CLOSED — VERIFIED**
 > Release: **v0.1.0** (published to GHCR)
 
-The platform can ingest and profile projects, produce a structured code map, generate prioritised test plans, produce deterministic test scaffolds, and execute them in an isolated Docker sandbox. It diagnoses test failures deterministically, improves generated tests deterministically, verifies improvements via deterministic re-testing, and evaluates the testing pipeline: dynamic Python execution coverage, bounded mutation testing, and bounded CPU/GPU benchmarking, all run inside the Docker sandbox. The pipeline supports source-code repair with human approval, persistence and recovery, observability, and project discovery. All stages are deterministic and private. No source code is modified without approval. No AI inference is required. No external/cloud calls.
+The platform can ingest and profile projects, produce a structured code map, generate prioritised test plans, produce deterministic test scaffolds, and execute them in an isolated Docker sandbox. It diagnoses test failures deterministically, improves generated tests deterministically, verifies improvements via deterministic re-testing, and evaluates the testing pipeline: dynamic Python execution coverage, bounded mutation testing, and bounded CPU/GPU benchmarking, all run inside the Docker sandbox. The pipeline supports source-code repair with human approval, persistence and recovery, observability, and project discovery. All stages are deterministic by default and private. Optional local AI assistance (test generation, diagnosis, repair suggestions via a loopback Ollama sidecar) is disabled by default and fails safe to deterministic behavior. No source code is modified without approval. No external/cloud calls.
 
 ## Milestones
 
@@ -22,7 +22,9 @@ The platform can ingest and profile projects, produce a structured code map, gen
 | M14 | Implemented | Source resolution, results semantics, pipeline resume |
 | M15 | Implemented | Persistence, recovery, observability, project discovery |
 | M16 | **CLOSED — VERIFIED** | Configuration, containerization, CI, release machinery |
-| M17 | **PLANNED** | NVIDIA DGX B200 deployment, GPU acceleration, AI inference |
+| M17-A/B/C | Implemented | Provider-independent local inference (Ollama sidecar), AI-assisted test generation, diagnosis, and repair candidates — all disabled by default |
+| M17-D/E1–E3 | Implemented | Evaluation harness and fixtures, adversarial validation, diagnosis/repair evaluation |
+| DGX B200 | **PLANNED** | NVIDIA DGX B200 deployment for larger GPU experiments (inference validated on local RTX 5060 only) |
 
 ## Long-Term Vision
 
@@ -51,7 +53,7 @@ These are planned, not yet implemented:
 - **Code intelligence:** Tree-sitter, code-aware RAG
 - **Vector store:** Qdrant
 - **Execution:** Docker sandboxed test execution
-- **Acceleration:** NVIDIA GPU inference (local RTX 5060; NVIDIA DGX B200 for larger experiments — **PLANNED, M17**)
+- **Acceleration:** NVIDIA GPU inference — local RTX 5060 verified (partial offload); NVIDIA DGX B200 for larger experiments — **PLANNED** (see [M17 — DGX B200](docs/milestones/M17-dgx-b200.md); local AI inference status in [AI Inference](docs/architecture/ai-inference.md))
 - **Language coverage:** Python, Java, JavaScript/TypeScript testing
 
 ## Development Principle
@@ -104,39 +106,79 @@ Open `http://localhost:8000` for the project-ingestion UI, or use the API direct
 Run tests:
 
 ```bash
-pytest          # 752 tests — ingestion, profiling, discovery, planning, generation, execution, diagnosis, improvement, retest, evaluation, API, security
+pytest          # 1760 tests — ingestion, profiling, discovery, planning, generation, execution, diagnosis, improvement, retest, evaluation, API, security, AI inference
 ```
+
+### Frontend Development
+
+```bash
+cd frontend
+npm install
+npm test -- --run     # 312 Vitest tests
+npm run build         # TypeScript check + production bundle
+npm run dev           # Vite dev server on http://127.0.0.1:5173
+```
+
+The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000` by
+default. If the backend runs on another port, set `ATP_API_TARGET` (PowerShell:
+`$env:ATP_API_TARGET='http://127.0.0.1:8010'; npm run dev`; bash:
+`ATP_API_TARGET=http://127.0.0.1:8010 npm run dev`).
 
 ### Container Deployment (Docker Compose)
 
 Full production topology for the whole platform (browser → nginx/SPA → FastAPI
-backend → Docker socket → dynamic testrunner containers). Linux host is the
-primary target; see [docs/deployment/deployment.md](docs/deployment/deployment.md) for Docker GID
-setup, identical-path workspace requirements, and security notes.
+backend → Docker socket → dynamic testrunner containers). Runs on Linux hosts
+and Windows with Docker Desktop; see
+[docs/deployment/deployment.md](docs/deployment/deployment.md) for Docker GID
+setup, workspace bind requirements (including the Windows Docker Desktop
+path scheme), and security notes.
+
+Host ports (defaults): **frontend http://localhost:5173**, **backend
+http://localhost:8000** (`/health`, `/ready`, `/docs`). Override them with
+`ATP_FRONTEND_HOST_PORT` / `ATP_BACKEND_HOST_PORT` if a port is already in use.
+The frontend proxies `/api` and `/health` to `backend:8000` over the compose
+network.
 
 ```bash
-# Pre-build the sandbox testrunner image, then the backend and frontend.
-docker compose --profile testrunner build testrunner backend frontend
+# 1. Machine-specific settings go in `.env` next to compose.yaml (gitignored;
+#    see .env.example). Windows Docker Desktop example:
+#      ATP_WORKSPACE_HOST_PATH='D:\Projects\AI Test Platform\backend\workspace'
+#      ATP_WORKSPACE_CONTAINER_PATH=/run/desktop/mnt/host/d/Projects/AI Test Platform/backend/workspace
+#      ATP_DOCKER_GID=0
+#    Linux defaults hold when unset (identical-path /var/lib/ai-test-platform/workspace).
 
-# Start the stack (frontend published on http://localhost:8080 by default).
+# 2. Build (first run / after code changes; also refreshes the sandbox image).
+docker compose --profile testrunner build
+
+# 3. Start the stack.
 docker compose up -d
 
-# Verify.
+# 4. Status / logs / stop.
 docker compose ps
-curl http://localhost:8080/health
-curl http://localhost:8080/ready
+docker compose logs -f backend frontend
+docker compose down            # containers + network; workspace data is kept
+```
+
+Verify:
+
+```bash
+curl http://localhost:8000/health   # backend
+curl http://localhost:8000/ready
+curl http://localhost:5173/health   # via nginx proxy (same handler)
 ```
 
 Notes:
 
-- Only the frontend publishes a host port; the backend is reachable only via
-  nginx. `/api/projects/from-path` is excluded at the proxy (bare-metal/local
-  development API only).
+- Both services publish host ports (5173 frontend, 8000 backend). The backend
+  port exposes the API/dashboard directly; `/api/projects/from-path` is
+  excluded at the nginx proxy only (available on the direct backend port).
 - The backend requires the Docker socket for sandboxed execution; mounting it
   grants host-root-equivalent Docker control — restrict this deployment to a
-  trusted host.
-- The workspace is an identical-path bind mount at
-  `/var/lib/ai-test-platform/workspace` (do not use a named volume).
+  trusted host. The socket is never exposed over TCP.
+- The workspace is a bind mount of the repo's `backend/workspace` on Windows
+  (see `.env` above) and an identical-path bind mount at
+  `/var/lib/ai-test-platform/workspace` on Linux (do not use a named volume).
+  Uploads and artifacts persist across `docker compose down`/`up`.
 
 ### Published Images (v0.1.0)
 
@@ -170,7 +212,7 @@ See [docs/release/CHANGELOG.md](docs/release/CHANGELOG.md) for the changelog.
 | [M16-A — Configuration](docs/milestones/M16-A-configuration.md) | Configuration and reproducibility |
 | [M16-B — Containerization](docs/milestones/M16-B-containerization.md) | Docker Compose topology |
 | [M16-C — CI/Release](docs/milestones/M16-C-ci-release.md) | CI workflow and release machinery |
-| [M17 — DGX B200](docs/milestones/M17-dgx-b200.md) | **PLANNED** — NVIDIA DGX B200 |
+| [M17 — DGX B200](docs/milestones/M17-dgx-b200.md) | **PLANNED** — NVIDIA DGX B200 (local AI inference implemented separately; see [AI Inference](docs/architecture/ai-inference.md)) |
 
 ## License
 

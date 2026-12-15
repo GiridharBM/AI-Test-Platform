@@ -5,7 +5,7 @@ weights and deterministic signals from the CodeMap and ProjectProfile.
 """
 
 from app.core import config
-from app.models.codemap import CodeMap, TestableTarget
+from app.models.codemap import CodeMap, SourceFunction, TestableTarget
 from app.models.project import ProjectProfile
 from app.services.call_graph import CallGraph
 
@@ -26,15 +26,17 @@ def score_target(
     if not target.has_tests:
         score += config.RISK_WEIGHT_NO_TESTS
 
-    # High argument count (≥4 args is elevated risk)
+    # High argument count (≥4 args is elevated risk). Function-only signal:
+    # classes resolve here too but carry no args/is_async of their own.
     func = _find_source_function(target, codemap)
-    if func and len(func.args) >= 4:
+    is_func = isinstance(func, SourceFunction)
+    if is_func and len(func.args) >= 4:
         score += config.RISK_WEIGHT_ARG_COUNT
-    elif func and len(func.args) >= 2:
+    elif is_func and len(func.args) >= 2:
         score += config.RISK_WEIGHT_ARG_COUNT * 0.5
 
     # Async functions
-    if func and func.is_async:
+    if is_func and func.is_async:
         score += config.RISK_WEIGHT_ASYNC
 
     # No docstring

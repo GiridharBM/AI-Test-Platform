@@ -11,9 +11,11 @@ The deterministic pipeline is fully self-contained: no LLM, no code execution,
 no import of user modules, no network access. Every path read from traceback /
 execution output is treated as untrusted and validated against the project
 before any filesystem use (diagnosis performs no filesystem reads on those
-paths anyway — linkage is purely structural against persisted .meta artifacts).
+paths anyway — linkage is purely structural against persisted .meta artifacts
+and the failure text).
 """
 
+import ast
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -47,6 +49,7 @@ from app.models.execution import (
     STATUS_UNAVAILABLE,
     TestExecutionResult,
 )
+from app.services import ai_diagnose
 
 # pytest -v result line: <file>::<func> PASSED|FAILED|ERROR (also SKIPPED/XFAIL),
 # optionally followed by pytest's trailing progress column ("[ 11%]") in
@@ -109,6 +112,30 @@ def _safe_basename(rel_path: str) -> str:
     """Return a normalized basename used for weak baseline linkage fallback."""
     n = rel_path.replace("\\", "/").rsplit("/", 1)[-1]
     return n if n else rel_path
+
+
+# Merge-rename prefix applied when user tests are copied into generated_tests/
+# (pipeline `_user_merge_dest`: `user_<base>` / `user_<i>_<base>`). Mappings
+# retain the original path, so matching tries the stripped basename as an
+# additional alternative — never as a replacement for exact matching.
+_MERGE_PREFIX_RE = re.compile(r"^user_(?:\d+_)?(.*)$")
+
+
+def _strip_merge_prefix(basename: str) -> str:
+    """Remove a merge-rename prefix, or return the basename unchanged."""
+    match = _MERGE_PREFIX_RE.match(basename)
+    return match.group(1) if match and match.group(1) else basename
+
+
+def _strip_param_suffix(test_func: str) -> str:
+    """Remove a pytest parametrize suffix (`test_x[a-b]` -> `test_x`).
+
+    CodeMap mappings record the undecorated function name; the suffix only
+    selects a case. The full node id remains untouched everywhere else
+    (finding ids, signatures, display).
+    """
+    head, sep, _ = test_func.partition("[")
+    return head if sep and head else test_func
 
 
 def _stable_path_key(rel: str) -> str:
@@ -334,6 +361,93 @@ def _resolve_qualified_name(codemap, qualified_name: str):
     return None
 
 
+# Call evidence: identifiers invoked inside the failure body (echoed source
+# lines and pytest `where`/`and` bindings). Extraction is textual/AST-only
+# against the already-captured traceback text — nothing is run, no file is
+# opened, and unrecognised shapes simply contribute no evidence.
+_CALL_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_BINDING_CLAUSE_RE = re.compile(r"^[+-]?\s*(?:where|and)\b.*?=\s*(?P<expr>.+)$")
+_ASSERT_IN_TEXT_RE = re.compile(r"\bassert\b\s*(?P<expr>.*)$")
+
+
+def _calls_in_text(text: str) -> list[str]:
+    """Return the callee names of calls appearing in `text`.
+
+    AST-first (`f(x)` -> `f`, `obj.m(x)` -> `m`); when the snippet does not
+    parse (e.g. the first line of a multi-line call cut off by --tb=short) a
+    strict identifier-before-parenthesis token scan is used instead. The AST
+    path never scans string literals, so message text cannot invent callers.
+    Order-preserving and duplicate-free.
+    """
+    names: list[str] = []
+
+    def _collect(name: str | None) -> None:
+        if name and name not in names:
+            names.append(name)
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        for m in _CALL_TOKEN_RE.finditer(text):
+            _collect(m.group(1))
+        return names
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            _collect(func.id)
+        elif isinstance(func, ast.Attribute):
+            _collect(func.attr)
+    return names
+
+
+def _extract_called_names(traceback: str) -> list[str]:
+    """Extract called names from a pytest --tb=short failure body.
+
+    Evidence sources, in first-appearance order:
+    1. Source lines echoed in the traceback (`    assert f(4, 4) is True`).
+    2. pytest binding clauses (`E    +  where False = f(4, 4)`,
+       `E    +  and ...`).
+    3. Assertion summary lines (`E   assert ...` / `E   <Exc>: assert ...`).
+    Frame header lines (`path:lineno: in func`) are skipped; those are handled
+    by the dedicated traceback rule.
+    """
+    names: list[str] = []
+    for raw in (traceback or "").splitlines():
+        text = raw.strip()
+        if not text or _FRAME_RE.match(text):
+            continue
+        if text.startswith("E"):
+            text = text[1:].strip()
+            m = _BINDING_CLAUSE_RE.match(text) or _ASSERT_IN_TEXT_RE.search(text)
+            if not m:
+                continue
+            text = m.group("expr")
+        for name in _calls_in_text(text):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _unique_named_symbol(codemap, name: str):
+    """Return the single source function/method named exactly `name`, or None.
+
+    Zero or multiple matches return None: an ambiguous bare name may never
+    silently select one module (the same fail-closed rule used elsewhere).
+    """
+    matches = []
+    for mod in codemap.source_modules:
+        for func in mod.functions:
+            if func.name == name:
+                matches.append(func)
+        for cls in mod.classes:
+            for meth in cls.methods:
+                if meth.name == name:
+                    matches.append(meth)
+    return matches[0] if len(matches) == 1 else None
+
+
 def link_to_codemap(
     codemap,
     test_file: str,
@@ -342,20 +456,27 @@ def link_to_codemap(
 ) -> list[SourceLocation]:
     """Link a failing test to source locations via the CodeMap.
 
-    Priority:
-    1. Direct traceback file/line against a codemap source module (high conf).
-    2. Via test_mappings: failing test -> source_target -> source location.
-    3. Direct baseline match of the failing test file to a source module name.
+    Priority (any location keeps its highest-confidence evidence):
+    1. Direct traceback file/line against a codemap source module (0.9).
+    2. Direct call evidence: source functions actually invoked in the failure
+       body, resolved by exact name only — ambiguous names are skipped (0.7).
+    3. Via test_mappings: failing test -> source_target -> source location.
+    4. Direct baseline match of the failing test file to a source module name.
     Returns an empty list when no reliable mapping exists (no invented data).
     """
     locations: list[SourceLocation] = []
-    seen: set[str] = set()
+    by_key: dict[tuple, int] = {}
 
     def _add(loc: SourceLocation) -> None:
         key = (loc.source_file, loc.line_start, loc.line_end, loc.qualified_name)
-        if key not in seen:
-            seen.add(key)
+        pos = by_key.get(key)
+        if pos is None:
+            by_key[key] = len(locations)
             locations.append(loc)
+        elif loc.confidence > locations[pos].confidence:
+            # Upgrade in place: stronger evidence may replace a weaker link to
+            # the same location; a weaker link never displaces a stronger one.
+            locations[pos] = loc
 
     # 1. Direct traceback evidence: <source_path>:<lineno>: in <func>
     if traceback:
@@ -386,16 +507,34 @@ def link_to_codemap(
                         confidence=0.9,
                     ))
 
-    # 2. Via test_mappings.
+    # 2. Direct call evidence from the failure body (exact-name resolution).
+    for name in _extract_called_names(traceback):
+        target = _unique_named_symbol(codemap, name)
+        if target is not None:
+            _add(SourceLocation(
+                source_file=target.file_path,
+                line_start=target.line_start,
+                line_end=target.line_end,
+                qualified_name=target.qualified_name,
+                confidence=0.7,
+            ))
+
+    # 3. Via test_mappings.
     rel_file = normalize_trace_path(test_file) or test_file
     rel_base = rel_file.replace("\\", "/").rsplit("/", 1)[-1]
+    # Merged user tests run renamed (`user_<base>`); mappings keep the
+    # original path, so compare the stripped basename as well.
+    rel_stripped = _strip_merge_prefix(rel_base)
+    # Parametrized node ids (`test_f[a-b]`) never appear in mappings.
+    base_func = _strip_param_suffix(test_func)
     for tm in codemap.test_mappings:
         # The failing generated test may live under a different relative base
         # than the codemap's source-tree test paths, so match on function name
         # (strongest signal) with a basename-aware file constraint.
         tm_base = tm.test_file.replace("\\", "/").rsplit("/", 1)[-1]
-        func_ok = tm.test_function == test_func or test_func.endswith(tm.test_function)
-        file_ok = tm.test_file == rel_file or tm_base == rel_base
+        func_ok = tm.test_function == base_func or base_func.endswith(tm.test_function)
+        file_ok = (tm.test_file == rel_file or tm_base == rel_base
+                   or tm_base == rel_stripped)
         if not (func_ok and file_ok):
             continue
         if tm.method == "none":
@@ -410,7 +549,7 @@ def link_to_codemap(
                 confidence=min(1.0, tm.confidence),
             ))
 
-    # 3. Direct baseline match: test file name matches a source module.
+    # 4. Direct baseline match: test file name matches a source module.
     base = _safe_basename(rel_file).lower().replace("_test", "").replace("test_", "")
     if not base:
         base = _safe_basename(rel_file).lower()
@@ -642,20 +781,14 @@ def diagnose_project(
 
     result = diagnose_execution(execution, codemap, test_plan)
 
-    if config.DIAGNOSIS_AI_ENABLED:
-        # Optional local/private AI boundary. Must never touch the network.
+    if ai_diagnose.ai_diagnosis_enabled():
+        # Optional local/private AI boundary (M17-C2): one validated
+        # hypothesis at most; deterministic findings are never modified.
+        # Must never touch the network; failures degrade to a warning.
         try:
-            from app.agents import llm
-            bug = llm.analyze(
-                {
-                    "project_id": project_id,
-                    "execution": execution,
-                    "findings": [f.model_dump() for f in result.findings],
-                }
+            result.warnings.extend(
+                ai_diagnose.maybe_append_ai_diagnosis(result, codemap)
             )
-            if bug is not None:
-                result.potential_bugs.append(bug)
-                result.summary.potential_bugs = len(result.potential_bugs)
         except Exception as exc:  # fail-safe: never break deterministic diagnosis
             result.warnings.append(f"Optional AI analysis unavailable: {exc}")
 

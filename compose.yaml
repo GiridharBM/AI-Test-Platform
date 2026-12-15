@@ -1,17 +1,35 @@
-# M16-B containerization & topology.
+# M16-B containerization & topology (Windows Docker Desktop compatible).
 #
-# Topology: browser -> frontend/nginx -> backend -> Docker socket ->
-# dynamic testrunner containers.
+# Topology: browser -> frontend/nginx (host :5173) -> backend (host :8000) ->
+# Docker socket -> dynamic testrunner containers.
 #
-# Only the frontend publishes a host port. The backend is never host-published
-# (reachable solely through nginx). The backend mounts the Docker socket so
-# the M6/M10 sandbox runner can create dynamic testrunner containers; this is
-# host-root-equivalent access and must not be exposed casually.
+# Host ports (defaults below; override for a busy host):
+#   frontend 5173 (matches the local Vite dev port), backend 8000.
+#   Set ATP_FRONTEND_HOST_PORT / ATP_BACKEND_HOST_PORT to move them.
+# The backend is also reachable directly on its host port (API + docs);
+# the frontend still proxies /api and /health to backend:8000 over the compose
+# network, so the browser never needs a hardcoded backend origin.
 #
-# The workspace must be a bind mount at the SAME absolute path on host and in
-# container (/var/lib/ai-test-platform/workspace): the backend creates
-# temporary directories that are later passed as absolute bind-mount paths to
-# the host Docker daemon (TMPDIR=/var/lib/ai-test-platform/workspace/.tmp).
+# The backend mounts the Docker socket so the M6/M10 sandbox runner can create
+# dynamic testrunner containers; this is host-root-equivalent access and must
+# not be exposed casually. The backend process is non-root (UID 1000); it
+# reaches the socket via `group_add` (ATP_DOCKER_GID).
+#
+# The workspace MUST be a bind mount whose CONTAINER path is resolvable by the
+# host Docker daemon, because the backend creates temporary directories under
+# TMPDIR and later passes their absolute paths as bind-mount sources to the
+# daemon when launching testrunner containers.
+#   - Linux: identical host<->container path (/var/lib/ai-test-platform/workspace).
+#   - Windows (Docker Desktop): a D:\... host path is visible to the daemon as
+#     /run/desktop/mnt/host/d/...  -> set in .env (machine-specific, gitignored):
+#       ATP_WORKSPACE_HOST_PATH=D:\Projects\AI Test Platform\backend\workspace
+#       ATP_WORKSPACE_CONTAINER_PATH=/run/desktop/mnt/host/d/Projects/AI Test Platform/backend/workspace
+#
+# Start/stop (from the repo root):
+#   docker compose up -d --build          # start (build first run / on changes)
+#   docker compose ps                     # status
+#   docker compose logs -f backend frontend
+#   docker compose down                   # stop (containers+network; volumes kept)
 
 name: ai-test-platform
 
@@ -27,23 +45,32 @@ services:
         testrunner: docker
     image: ai-test-platform-backend
     environment:
-      ATP_WORKSPACE_DIR: /var/lib/ai-test-platform/workspace
+      ATP_WORKSPACE_DIR: "${ATP_WORKSPACE_CONTAINER_PATH:-/var/lib/ai-test-platform/workspace}"
       ATP_BACKEND_HOST: 0.0.0.0
       ATP_BACKEND_PORT: "8000"
       ATP_TESTRUNNER_IMAGE: ai-test-platform-testrunner
-      TMPDIR: /var/lib/ai-test-platform/workspace/.tmp
+      TMPDIR: "${ATP_WORKSPACE_CONTAINER_PATH:-/var/lib/ai-test-platform/workspace}/.tmp"
     volumes:
-      - /var/lib/ai-test-platform/workspace:/var/lib/ai-test-platform/workspace
-      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: "${ATP_WORKSPACE_HOST_PATH:-/var/lib/ai-test-platform/workspace}"
+        target: "${ATP_WORKSPACE_CONTAINER_PATH:-/var/lib/ai-test-platform/workspace}"
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
     # Non-root backend (UID 1000) reaches the socket via the Docker group.
-    # ATP_DOCKER_GID = numeric GID of docker group on the Docker HOST
-    # (getent group docker | cut -d: -f3, or stat -c '%g' /var/run/docker.sock).
+    # ATP_DOCKER_GID = numeric GID of the socket's group:
+    #   Linux:            getent group docker | cut -d: -f3
+    #   Docker Desktop:   0 (the socket is root:root 0660 in the VM)
     group_add:
-      - "${ATP_DOCKER_GID:-999}"
+      - "${ATP_DOCKER_GID:-0}"
+    ports:
+      - "${ATP_BACKEND_HOST_PORT:-8000}:8000"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5).status == 200 else sys.exit(1)"]
-      start_period: 20s
+      # First start also chowns the bind-mounted workspace in the entry
+      # command; on a large workspace that can take a few seconds.
+      start_period: 30s
       interval: 15s
       timeout: 10s
       retries: 10
@@ -56,7 +83,7 @@ services:
       dockerfile: Dockerfile
     image: ai-test-platform-frontend
     ports:
-      - "${ATP_FRONTEND_PORT:-8080}:80"
+      - "${ATP_FRONTEND_HOST_PORT:-5173}:80"
     depends_on:
       backend:
         condition: service_healthy
@@ -72,6 +99,7 @@ services:
 
   # Build-only: produces the frozen ai-test-platform-testrunner image in the
   # shared daemon before the backend runs. Never started by a default `up`.
+  # Rebuild with: docker compose --profile testrunner build
   testrunner:
     image: ai-test-platform-testrunner
     build:

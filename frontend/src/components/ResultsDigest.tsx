@@ -2,6 +2,8 @@ import { apiErrorMessage, ApiError } from '../api/client'
 import type { DigestVerdict } from '../api/types'
 import { useResultsDigest } from '../hooks/useResultsDigest'
 
+import { ProvenanceMark } from './ui'
+
 interface ResultsDigestProps {
   projectId: string
 }
@@ -17,13 +19,13 @@ const VERDICT_LABEL: Record<DigestVerdict, string> = {
 }
 
 const VERDICT_STYLE: Record<DigestVerdict, string> = {
-  passed: 'border-emerald-800/40 bg-emerald-950/20 text-emerald-300',
-  failed: 'border-red-800/60 bg-red-950/30 text-red-300',
-  no_execution: 'border-slate-700 bg-slate-900 text-slate-300',
-  blocked: 'border-amber-800/60 bg-amber-950/30 text-amber-300',
-  unavailable: 'border-amber-800/60 bg-amber-950/30 text-amber-300',
-  repair_pending: 'border-amber-800/60 bg-amber-950/30 text-amber-300',
-  rejected: 'border-red-800/60 bg-red-950/30 text-red-300',
+  passed: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+  failed: 'border-red-200 bg-red-50 text-red-800',
+  no_execution: 'border-linestrong bg-surface text-slate-700',
+  blocked: 'border-amber-200 bg-amber-50 text-amber-800',
+  unavailable: 'border-amber-200 bg-amber-50 text-amber-800',
+  repair_pending: 'border-amber-200 bg-amber-50 text-amber-800',
+  rejected: 'border-red-200 bg-red-50 text-red-800',
 }
 
 function Section({
@@ -37,10 +39,10 @@ function Section({
     <div
       role="region"
       aria-label={label}
-      className="rounded-lg border border-slate-800 bg-slate-900 p-4"
+      className="rounded-lg border border-line bg-surface p-4"
     >
-      <h3 className="text-sm font-semibold text-slate-200">{label}</h3>
-      <div className="mt-2 space-y-1 text-sm text-slate-300">{children}</div>
+      <h3 className="text-sm font-semibold text-ink">{label}</h3>
+      <div className="mt-2 space-y-1 text-sm text-slate-700">{children}</div>
     </div>
   )
 }
@@ -54,8 +56,8 @@ function Kvp({
 }) {
   return (
     <div className="flex items-baseline gap-2">
-      <span className="text-slate-400">{label}:</span>{' '}
-      <span className="text-slate-200">{value}</span>
+      <span className="text-slate-600">{label}:</span>{' '}
+      <span className="text-ink">{value}</span>
     </div>
   )
 }
@@ -69,7 +71,7 @@ function VerdictBadge({ verdict, reason }: { verdict: DigestVerdict; reason: str
         </span>{' '}
         {VERDICT_LABEL[verdict]}
       </p>
-      {reason !== '' && <p className="mt-1 text-sm text-slate-300">{reason}</p>}
+      {reason !== '' && <p className="mt-1 text-sm text-slate-700">{reason}</p>}
     </div>
   )
 }
@@ -79,7 +81,7 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
 
   if (query.isPending && query.data === undefined) {
     return (
-      <div aria-busy="true" className="text-sm text-slate-400">
+      <div aria-busy="true" className="text-sm text-slate-600">
         Loading results summary…
       </div>
     )
@@ -89,13 +91,13 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
     const notFound =
       query.error instanceof ApiError && query.error.status === 404
     return (
-      <div className="rounded-lg border border-slate-800 bg-slate-900 p-4">
-        <p className="text-sm font-medium text-slate-300">
+      <div className="rounded-lg border border-line bg-surface p-4">
+        <p className="text-sm font-medium text-slate-700">
           {notFound ? 'Results are not available for this project.' : 'Could not load results.'}
         </p>
         {!notFound && (
           <>
-            <p className="mt-1 text-xs text-red-200/70">
+            <p className="mt-1 text-xs text-red-700">
               Error: {apiErrorMessage(query.error)}
             </p>
             <button
@@ -124,7 +126,7 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
   return (
     <div className="space-y-3">
       {stale && (
-        <p role="status" className="text-xs text-amber-200/90">
+        <p role="status" className="text-xs text-amber-800">
           Results may be out of date — the latest refresh failed. Showing the
           last successfully loaded results.
         </p>
@@ -132,7 +134,7 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
       <VerdictBadge verdict={d.overall_verdict} reason={d.reason} />
 
       {d.warnings.length > 0 && (
-        <ul className="list-inside list-disc text-amber-200/90">
+        <ul className="list-inside list-disc text-amber-800">
           {d.warnings.map((w, i) => <li key={i}>{w}</li>)}
         </ul>
       )}
@@ -153,6 +155,40 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
               <Kvp label="Skipped" value={counts.skipped} />
             </div>
           )}
+          {counts !== null && counts.failed_behavioral !== undefined && (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1">
+              <Kvp label="Failed (behavioral)" value={counts.failed_behavioral} />
+              <Kvp
+                label="Failed (incomplete scaffolds)"
+                value={counts.failed_incomplete_scaffold ?? 0}
+              />
+              <Kvp
+                label="Failed (non-behavioral)"
+                value={counts.failed_non_behavioral ?? 0}
+              />
+              {(counts.user_authored_failed ?? 0) > 0 && (
+                <Kvp
+                  label="Failed (user-authored)"
+                  value={counts.user_authored_failed ?? 0}
+                />
+              )}
+              {(counts.collection_errors ?? 0) > 0 && (
+                <Kvp label="Collection errors" value={counts.collection_errors ?? 0} />
+              )}
+            </div>
+          )}
+          {(d.tolerated_failures ?? []).length > 0 && (
+            <div className="mt-2 rounded-md border border-amber-200 bg-amber-50 p-2">
+              <p className="text-xs font-medium text-amber-800">
+                Tolerated failures (not counted as passing)
+              </p>
+              <ul className="mt-1 list-inside list-disc space-y-0.5 font-mono text-xs text-amber-800">
+                {(d.tolerated_failures ?? []).map((name) => (
+                  <li key={name}>{name}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </Section>
       )}
 
@@ -168,8 +204,12 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
       {(d.diagnosis_status !== null || d.failing_tests.length > 0) && (
         <Section label="Diagnosis">
           {d.diagnosis_status !== null && <Kvp label="Status" value={d.diagnosis_status} />}
+          <p className="flex items-center gap-1.5 text-xs text-slate-600">
+            <ProvenanceMark kind="measured" />
+            Measured by the deterministic pipeline
+          </p>
           {d.failing_tests.length === 0 ? (
-            <p className="text-slate-400">No failing tests.</p>
+            <p className="text-slate-600">No failing tests.</p>
           ) : (
             <ul className="space-y-2 pt-1">
               {d.failing_tests.map((ft) => (
@@ -177,14 +217,19 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
                   key={`${ft.test_file}:${ft.test_function}`}
                   className="rounded-md border border-slate-800 bg-slate-950 p-2"
                 >
-                  <p className="font-mono text-xs text-slate-200">
-                    {ft.test_function} <span className="text-slate-500">({ft.status})</span>
+                  <p className="flex items-start gap-2 font-mono text-xs text-slate-200">
+                    <span className="mt-1 shrink-0">
+                      <ProvenanceMark kind="measured" />
+                    </span>
+                    <span>
+                      {ft.test_function} <span className="text-slate-400">({ft.status})</span>
+                    </span>
                   </p>
                   {ft.source_file !== '' && (
                     <p className="mt-0.5 text-xs text-slate-400">
                       {ft.source_file}
                       {ft.source_line_start !== null && `:${ft.source_line_start}`}
-                      {ft.source_qualified_name !== '' && ` · ${ft.source_qualified_name}`}
+                      {ft.source_qualified_name !== '' && ` (${ft.source_qualified_name})`}
                     </p>
                   )}
                   {ft.message !== '' && (
@@ -218,7 +263,7 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
             <Kvp label="Re-test" value={d.retest_status} />
           )}
           {repair !== null && (
-            <div className="border-t border-slate-800 pt-2">
+            <div className="border-t border-line pt-2">
               <Kvp label="Repair" value={repair.approval_state} />
               {repair.selected_file_path !== '' && (
                 <Kvp label="Repair target" value={repair.selected_file_path} />
@@ -227,17 +272,17 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
                 <Kvp label="Final validation" value={repair.final_validation_status} />
               )}
               {repair.final_validation_reason !== '' && (
-                <p className="text-xs text-slate-400">{repair.final_validation_reason}</p>
+                <p className="text-xs text-slate-600">{repair.final_validation_reason}</p>
               )}
               {repair.reasons.length > 0 && (
-                <ul className="list-inside list-disc text-xs text-slate-400">
+                <ul className="list-inside list-disc text-xs text-slate-600">
                   {repair.reasons.map((r, i) => <li key={i}>{r}</li>)}
                 </ul>
               )}
             </div>
           )}
           {d.evaluation !== null && (
-            <div className="border-t border-slate-800 pt-2">
+            <div className="border-t border-line pt-2">
               <Kvp label="Evaluation" value={d.evaluation.status} />
               {d.evaluation.coverage_status === 'completed' &&
                 d.evaluation.line_coverage_percentage !== null && (

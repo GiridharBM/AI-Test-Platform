@@ -294,10 +294,16 @@ class TestRunMutation:
             r = mut.run_mutation(src, tdir, "p1", max_mutants=0)
         assert r.total_mutants == 0
         assert not mock.called
+        # Disabled mutation is a completed run with zero sites: the pinned
+        # 0.0 score (distinct from the None "inconclusive" score).
+        assert r.status == EVAL_COMPLETED
+        assert r.mutation_score == 0.0
+        assert r.valid_mutants == 0
 
     def test_killed_survived_tracking(self, tmp_path):
         src, tdir = self._setup(tmp_path, src_text="def f(a, b):\n    if a > b:\n        return a + b\n")
         outcomes = iter([
+            _outcome(returncode=0, stdout="tests/test_a.py::test_add PASSED\n1 passed\n"),  # clean baseline
             _outcome(returncode=1, stdout="tests/test_a.py::test_add FAILED\n1 failed\n"),  # killed
             _outcome(returncode=0, stdout="tests/test_a.py::test_add PASSED\n1 passed\n"),  # survived
         ])
@@ -312,14 +318,37 @@ class TestRunMutation:
     def test_timeout_mutant(self, tmp_path):
         src, tdir = self._setup(tmp_path)
         with patch("app.evaluation.mutation.run_sandboxed_command",
-                   return_value=_outcome(timed_out=True)):
+                   side_effect=[
+                       _outcome(returncode=0, stdout="PASSED\n1 passed\n"),  # clean baseline
+                       _outcome(timed_out=True),
+                   ]):
             r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
         assert r.timeout >= 1
+
+    def test_all_mutants_timeout_yields_no_score(self, tmp_path):
+        """When every mutant times out the run completes with NO valid mutants:
+        the score must be None (inconclusive), never a fabricated 0.0."""
+        src, tdir = self._setup(tmp_path)
+        with patch("app.evaluation.mutation.run_sandboxed_command",
+                   side_effect=[
+                       _outcome(returncode=0, stdout="PASSED\n1 passed\n"),  # clean baseline
+                       _outcome(timed_out=True),  # the only mutant times out
+                   ]):
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_COMPLETED
+        assert r.total_mutants == 1
+        assert r.timeout == 1
+        assert r.valid_mutants == 0
+        assert r.mutation_score is None
+        assert any("1 timed out" in reason for reason in r.reasons)
 
     def test_error_mutant(self, tmp_path):
         src, tdir = self._setup(tmp_path)
         with patch("app.evaluation.mutation.run_sandboxed_command",
-                   return_value=_outcome(returncode=1, stdout="tests/test_a.py::t ERROR\n1 error\n")):
+                   side_effect=[
+                       _outcome(returncode=0, stdout="PASSED\n1 passed\n"),  # clean baseline
+                       _outcome(returncode=1, stdout="tests/test_a.py::t ERROR\n1 error\n"),
+                   ]):
             r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
         assert r.error >= 1
 
@@ -341,6 +370,8 @@ class TestRunMutation:
                    side_effect=DockerUnavailable("docker down")):
             r = mut.run_mutation(src, tdir, "p1")
         assert r.status == EVAL_UNAVAILABLE
+        assert r.mutation_score is None
+        assert r.total_mutants == 0
 
     def test_source_remains_untouched(self, tmp_path):
         src_text = "def add(a, b):\n    return a + b\n"
@@ -358,9 +389,11 @@ class TestRunMutation:
             return _outcome(returncode=0, stdout="PASSED\n1 passed\n")
         with patch("app.evaluation.mutation.run_sandboxed_command", side_effect=_fake):
             r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
-        # Each mutant run used a mutated source copy, never the original.
-        assert captured
-        for text in captured:
+        # The first call is the baseline gate on the unmodified source; every
+        # subsequent call used a mutated source copy, never the original.
+        assert captured[0] == "def add(a, b):\n    return a + b\n"
+        assert len(captured) == 2
+        for text in captured[1:]:
             assert "return a - b" in text  # add_to_sub applied
         assert (src / "app.py").read_text() == "def add(a, b):\n    return a + b\n"
 
@@ -403,6 +436,129 @@ class TestRunMutation:
             r2 = mut.run_mutation(src, tdir, "p1", max_mutants=10)
         c2 = [m.id for m in r2.mutants]
         assert c1 == c2
+
+
+# ── Mutation baseline gate (Phase 5B-P0) ────────────────────────────
+
+class TestBaselineGate:
+    def _setup(self, tmp_path):
+        src = tmp_path / "source"
+        src.mkdir()
+        (src / "app.py").write_text("def add(a, b):\n    return a + b\n")
+        tdir = tmp_path / "gen"
+        tdir.mkdir()
+        (tdir / "test_app.py").write_text("def test_add(): pass")
+        return src, tdir
+
+    def test_baseline_runs_first_on_unmodified_source(self, tmp_path):
+        src, tdir = self._setup(tmp_path)
+        seen = []
+        def _fake(pid, source_root, test_dir, entrypoint, args, timeout=None):
+            seen.append(source_root)
+            return _outcome(returncode=0, stdout="PASSED\n1 passed\n")
+        with patch("app.evaluation.mutation.run_sandboxed_command", side_effect=_fake):
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_COMPLETED
+        assert seen[0] == src  # baseline ran on the unmodified source
+        assert len(seen) == 2  # baseline + one mutant copy
+        assert all(s != src for s in seen[1:])
+
+    def test_failing_baseline_blocks(self, tmp_path):
+        src, tdir = self._setup(tmp_path)
+        with patch(
+            "app.evaluation.mutation.run_sandboxed_command",
+            return_value=_outcome(
+                returncode=1,
+                stdout="tests/test_app.py::test_add FAILED\n1 failed in 0.1s\n",
+            ),
+        ) as mock:
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_BLOCKED
+        assert r.mutation_score is None
+        assert r.killed == 0
+        assert r.valid_mutants == 0
+        assert r.total_mutants == 0
+        assert mock.call_count == 1  # no mutant trials after a failed baseline
+        assert any("not clean" in w and "meaningful" in w for w in r.warnings)
+
+    def test_scaffold_baseline_blocks_and_cannot_inflate(self, tmp_path):
+        src, tdir = self._setup(tmp_path)
+        with patch(
+            "app.evaluation.mutation.run_sandboxed_command",
+            return_value=_outcome(
+                returncode=1,
+                stdout=(
+                    "tests/test_catalog.py::test_price FAILED\n"
+                    "E   NotImplementedError: Edge case: None value\n"
+                    "1 failed in 0.1s\n"
+                ),
+            ),
+        ) as mock:
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_BLOCKED
+        assert r.mutation_score is None  # scaffold failure cannot inflate the score
+        assert r.killed == 0
+        assert mock.call_count == 1
+
+    @pytest.mark.parametrize("returncode,stdout", [
+        (2, "ERROR tests/test_app.py - ImportError: No module named 'nope'\n"),
+        (5, "no tests ran in 0.01s\n"),
+        (1, "tests/test_app.py::test_x ERROR\n1 error\n"),
+    ])
+    def test_error_baseline_blocks(self, tmp_path, returncode, stdout):
+        src, tdir = self._setup(tmp_path)
+        with patch(
+            "app.evaluation.mutation.run_sandboxed_command",
+            return_value=_outcome(returncode=returncode, stdout=stdout),
+        ) as mock:
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_BLOCKED
+        assert r.mutation_score is None
+        assert mock.call_count == 1
+
+    def test_timeout_baseline_blocks(self, tmp_path):
+        src, tdir = self._setup(tmp_path)
+        with patch(
+            "app.evaluation.mutation.run_sandboxed_command",
+            return_value=_outcome(timed_out=True),
+        ) as mock:
+            r = mut.run_mutation(src, tdir, "p1", max_mutants=10)
+        assert r.status == EVAL_BLOCKED
+        assert r.mutation_score is None
+        assert mock.call_count == 1
+
+
+class TestBlockedMutationSerialization:
+    """A blocked mutation component must never serialize a numeric score."""
+
+    def test_blocked_result_json_has_null_score(self):
+        r = MutationResult(
+            status=EVAL_BLOCKED,
+            warnings=["Baseline test run is not clean (failing test(s) present); "
+                      "a mutation score would not be meaningful. No mutants were evaluated."],
+        )
+        payload = json.loads(r.model_dump_json())
+        assert payload["status"] == EVAL_BLOCKED
+        assert payload["mutation_score"] is None
+        assert payload["valid_mutants"] == 0
+        back = MutationResult.model_validate_json(r.model_dump_json())
+        assert back.mutation_score is None
+        assert back.status == EVAL_BLOCKED
+
+    def test_blocked_envelope_round_trip(self):
+        env = EvaluationResult(
+            project_id="p", status=EVAL_BLOCKED, created_at=_CREATED,
+            mutation=MutationResult(
+                status=EVAL_BLOCKED,
+                warnings=["Baseline test run is not clean (failing test(s) present); "
+                          "a mutation score would not be meaningful. No mutants were evaluated."],
+            ),
+        )
+        payload = json.loads(env.model_dump_json())
+        assert payload["status"] == EVAL_BLOCKED
+        assert payload["mutation"]["mutation_score"] is None
+        assert payload["mutation"]["warnings"]
+        assert MutationResult.model_validate(payload["mutation"]).mutation_score is None
 
 
 # ── Benchmark ───────────────────────────────────────────────────────
@@ -571,6 +727,27 @@ class TestEvaluateFromArtifacts:
             r = evaluate_from_artifacts("p1", src, tdir, _retest(status))
             assert _c.called and _m.called and _b.called
             assert r.coverage.status == EVAL_COMPLETED
+
+    @patch("app.evaluation.orchestrator.benchmark.run_benchmark")
+    @patch("app.evaluation.orchestrator.mutation.run_mutation")
+    @patch("app.evaluation.orchestrator.coverage.run_coverage")
+    def test_blocked_mutation_blocks_and_omits_score(
+        self, _c, _m, _b, tmp_path,
+    ):
+        _c.return_value = CoverageResult(status=EVAL_COMPLETED, line_percentage=100.0)
+        _m.return_value = MutationResult(
+            status=EVAL_BLOCKED,
+            warnings=["Baseline test run is not clean (failing test(s) present); "
+                      "a mutation score would not be meaningful. No mutants were evaluated."],
+        )
+        _b.return_value = BenchmarkResult(status=EVAL_COMPLETED, median_seconds=0.1)
+        src, tdir = _pad(tmp_path)
+        r = evaluate_from_artifacts("p1", src, tdir)
+        assert r.status == EVAL_BLOCKED
+        assert r.mutation.mutation_score is None
+        assert "mutation score" not in r.summary
+        assert "mutation:blocked" in r.summary
+        assert any("not clean" in w for w in r.warnings)
 
 
 class TestM9Behavior:

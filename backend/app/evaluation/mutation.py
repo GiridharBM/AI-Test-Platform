@@ -8,6 +8,9 @@ is left behind.
 Boundaries
 ----------
 * Reuses the M6/Docker sandbox for every test execution (never on the host).
+* Fail-closed baseline gate: trials run, and a mutation score is produced,
+  only when the unmodified source passes its test suite in the same sandbox;
+  a dirty baseline yields a blocked result with no mutation score.
 * Strict limits: EVALUATION_MAX_MUTANTS mutants, per-mutant timeout, and an
   overall wall-clock budget guard.
 * Mutation score denominator = valid executable mutants (killed + survived);
@@ -185,6 +188,11 @@ _RESULT_LINE_RE = re.compile(
     r"::\S+\s+(PASSED|FAILED|ERROR|SKIPPED)(?:\s*\[\s*\d+%\])?\s*$"
 )
 
+# Some terminals set FORCE_COLOR/COLORTERM, and pytest then emits ANSI SGR
+# sequences even when stdout is captured. Strip them before parsing so
+# classification never depends on the caller's terminal settings.
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
 # Per-mutant runs use -v so pytest emits per-test outcome lines that the
 # classifier can parse from real output (not just exit codes).
 _PYTEST_ARGS = ["-v", "--no-header", "--tb=short", "-p", "no:cacheprovider"]
@@ -237,6 +245,7 @@ def classify_mutant(stdout: str, timed_out: bool, returncode: int | None = None)
     if timed_out:
         return MUTANT_TIMEOUT, "test execution timed out on the mutant"
 
+    stdout = _ANSI_ESCAPE_RE.sub("", stdout)
     passed, failed, errors, skipped = _count_pytest_results(stdout)
 
     if returncode is not None:
@@ -289,7 +298,14 @@ def run_mutation(
     max_mutants: int | None = None,
     timeout: int | None = None,
 ) -> MutationResult:
-    """Run bounded mutation testing on an isolated copy of the source."""
+    """Run bounded mutation testing on an isolated copy of the source.
+
+    A baseline run of the unmodified source and test suite gates the mutant
+    loop: when the baseline is not clean (failing tests, collection or
+    execution errors, or a timeout) the result is blocked with no mutation
+    score; when the runtime is unavailable the result is unavailable. Mutants
+    are only evaluated on a clean baseline.
+    """
     max_mutants = max_mutants if max_mutants is not None else config.EVALUATION_MAX_MUTANTS
     timeout = timeout if timeout is not None else config.MUTATION_TIMEOUT_SECONDS
     total_budget = config.EVALUATION_TOTAL_TIMEOUT_SECONDS
@@ -323,6 +339,36 @@ def run_mutation(
             valid_mutants=0,
             mutation_score=0.0,
             reasons=["No mutation sites found or mutation disabled."],
+        )
+
+    # Fail-closed baseline gate: pre-existing failures (e.g. NotImplementedError
+    # scaffolds) would fail every mutant run and be misclassified as killed
+    # mutations, inflating the score. A score is only produced when the
+    # unmodified source already passes its test suite in the same sandbox.
+    try:
+        baseline = run_sandboxed_command(
+            project_id, source_root, test_dir,
+            ["pytest"], _PYTEST_ARGS, timeout=timeout,
+        )
+    except DockerUnavailable as exc:
+        return MutationResult(status=EVAL_UNAVAILABLE, warnings=[str(exc)])
+
+    baseline_status, _ = classify_mutant(
+        baseline.stdout, baseline.timed_out, baseline.returncode
+    )
+    if baseline_status != MUTANT_SURVIVED:
+        baseline_labels = {
+            MUTANT_KILLED: "failing test(s) present",
+            MUTANT_ERROR: "test run errored or could not be assessed",
+            MUTANT_TIMEOUT: "test run timed out",
+        }
+        label = baseline_labels.get(baseline_status, baseline_status)
+        return MutationResult(
+            status=EVAL_BLOCKED,
+            warnings=[
+                f"Baseline test run is not clean ({label}); a mutation score "
+                "would not be meaningful. No mutants were evaluated."
+            ],
         )
 
     results: list[Mutant] = []

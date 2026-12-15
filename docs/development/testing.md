@@ -17,12 +17,6 @@ Run a specific test:
 pytest tests/test_health.py -v
 ```
 
-Run with coverage:
-
-```bash
-pytest --cov=app --cov-report=term-missing
-```
-
 ## Frontend Tests
 
 ```bash
@@ -35,6 +29,9 @@ Run in watch mode:
 ```bash
 npx vitest
 ```
+
+Frontend baseline: 28 files / 293 tests passing, plus `npm run typecheck`
+and `npm run build` clean.
 
 ## Typecheck
 
@@ -88,7 +85,16 @@ Backend tests are organized by feature:
 | `test_repair.py` | Source-code repair |
 | `test_readiness.py` | Health/readiness endpoints |
 | `test_config_env.py` | Environment variable configuration |
-| `test_security.py` | Security boundary tests |
+| `test_ai_testgen.py` / `test_ai_testbodies.py` | AI-assisted test generation and body validation |
+| `test_ai_diagnose.py` | AI-assisted diagnosis gating and validation |
+| `test_ai_repair.py` | AI repair candidates in the M11 workflow |
+| `test_llm_provider.py` / `test_ollama_backend.py` | Provider interface, sidecar client, GPU detection |
+| `test_e2_adversarial.py` | Adversarial validator and mocked-provider tests |
+| `test_ai_testgen.py` / `test_ai_testbodies.py` | AI-assisted test generation and body validation |
+| `test_ai_diagnose.py` | AI-assisted diagnosis gating and validation |
+| `test_ai_repair.py` | AI repair candidates in the M11 workflow |
+| `test_llm_provider.py` / `test_ollama_backend.py` | Provider interface, sidecar client, GPU detection |
+| `test_e2_adversarial.py` | Adversarial validator and mocked-provider tests |
 
 ## Docker Sandbox Tests
 

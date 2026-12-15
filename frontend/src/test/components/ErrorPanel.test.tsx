@@ -79,8 +79,9 @@ describe('ErrorPanel', () => {
     expect(screen.getByText('Unavailable')).toBeDefined()
     expect(screen.getByText('(unavailable)')).toBeDefined()
     expect(
-      screen.getByText('Model provider API is unreachable.'),
-    ).toBeDefined()
+      screen.getAllByText('Model provider API is unreachable.').length,
+    ).toBeGreaterThan(0)
+    expect(screen.getByText(/^Failed stage:/)).toBeDefined()
   })
 
   it('renders the rejected heading and raw chip', () => {
@@ -158,5 +159,47 @@ describe('ErrorPanel', () => {
     expect(
       await screen.findByText(/Could not reach the server/i),
     ).toBeDefined()
+  })
+
+  it('shows the failed stage with its record reason', () => {
+    renderPanel('failed', {
+      stage_history: [
+        {
+          stage: 'generate',
+          status: 'failed',
+          start_time: '2026-01-01T09:00:00Z',
+          end_time: '2026-01-01T09:01:00Z',
+          result_id: '',
+          reason: 'Test generation produced no executable test files.',
+          warnings: [],
+        },
+      ],
+    })
+    expect(screen.getByText('Failed stage: Generate')).toBeDefined()
+    expect(
+      screen.getByText('Test generation produced no executable test files.'),
+    ).toBeDefined()
+  })
+
+  it('shows the failed stage label without a reason line when absent', () => {
+    renderPanel('failed', {
+      stage_history: [
+        {
+          stage: 'generate',
+          status: 'failed',
+          start_time: '2026-01-01T09:00:00Z',
+          end_time: '2026-01-01T09:01:00Z',
+          result_id: '',
+          reason: '',
+          warnings: [],
+        },
+      ],
+    })
+    expect(screen.getByText('Failed stage: Generate')).toBeDefined()
+  })
+
+  it('omits the failed-stage block when history has no failure', () => {
+    renderPanel('failed', { stage_history: [] })
+    expect(screen.queryByText(/^Failed stage:/)).toBeNull()
   })
 })

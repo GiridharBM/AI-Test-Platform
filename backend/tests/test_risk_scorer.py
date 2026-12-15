@@ -283,3 +283,21 @@ def test_score_bounded():
 
     score = score_target(target, codemap, profile, cg)
     assert 0.0 <= score <= 1.0
+
+
+def test_class_target_scores_without_args_signal():
+    cls = SourceClass(
+        name='Calc', qualified_name='Calc', file_path='app.py',
+        line_start=1, line_end=10,
+    )
+    target = TestableTarget(
+        qualified_name='Calc', file_path='app.py',
+        target_type='class', has_tests=False,
+    )
+    codemap = _make_codemap(classes=[cls], targets=[target])
+    profile = _make_profile()
+    cg = CallGraph()
+
+    score = score_target(target, codemap, profile, cg)
+    assert 0.0 <= score <= 1.0
+    assert score == score_all(codemap, profile, cg)['Calc']

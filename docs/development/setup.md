@@ -65,6 +65,36 @@ Key variables:
 
 The backend does **not** load `.env` itself; it reads `ATP_*` environment variables directly.
 
+## Local AI Inference (optional, disabled by default)
+
+The deterministic pipeline needs no model. To enable the opt-in local AI
+stages (test generation, diagnosis, repair suggestions):
+
+```bash
+# 1. Install Ollama from https://ollama.com, then start the sidecar.
+ollama serve
+
+# 2. Pull the model once (weights stay on this machine).
+ollama pull qwen2.5-coder:7b
+
+# 3. Verify the runtime (stdlib-only probe; records GPU offload evidence).
+cd backend
+python scripts/llm_verify.py
+```
+
+Enable stages explicitly (every stage defaults off):
+
+```bash
+set ATP_LLM_ENABLED=true
+set ATP_LLM_PROVIDER=ollama
+set ATP_LLM_ENABLE_GENERATE=true   # or _DIAGNOSE / _REPAIR per stage
+```
+
+All `ATP_LLM_*` knobs are documented in the root `.env.example`; invalid
+values fail fast at backend startup. See
+[AI Inference](../architecture/ai-inference.md) for the architecture,
+verification evidence, and limitations.
+
 ## Docker/Compose Development Path
 
 For containerized development:

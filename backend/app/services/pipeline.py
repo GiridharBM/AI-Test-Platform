@@ -24,6 +24,7 @@ truth. Stage-success predicates:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -91,6 +92,12 @@ from app.models.retest import (
     RETEST_REGRESSION,
     RETEST_STILL_FAILING,
     RETEST_UNAVAILABLE,
+)
+from app.models.test_generation import (
+    ASSET_ORIGIN_USER,
+    MergeMapEntry,
+    TestGenerationResult,
+    compute_asset_id,
 )
 from app.models.test_plan import TestPlan
 from app.services import project_discovery as discovery
@@ -267,16 +274,19 @@ def _created(obj) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Concurrency guard (one pipeline mutation at a time per project)
+# Concurrency guard (one pipeline mutation, standalone repair run, or
+# standalone approval at a time per project). Reentrant: a pipeline stage
+# that invokes the repair service while already holding the lock re-acquires
+# it safely on the same thread.
 # ---------------------------------------------------------------------------
 
-_locks: dict[str, threading.Lock] = {}
+_locks: dict[str, threading.RLock] = {}
 _guard = threading.Lock()
 
 
-def _project_lock(project_id: str) -> threading.Lock:
+def _project_lock(project_id: str) -> threading.RLock:
     with _guard:
-        return _locks.setdefault(project_id, threading.Lock())
+        return _locks.setdefault(project_id, threading.RLock())
 
 
 # ---------------------------------------------------------------------------
@@ -391,15 +401,17 @@ def _ensure_pytest_collection(gen_dir: Path) -> None:
 
 
 def _merge_user_tests(
-    gen_dir: Path, source_root: Path, test_rel_paths: list[str],
-) -> list[str]:
+    gen_dir: Path, source_root: Path, test_rel_paths: list[str], project_id: str,
+) -> list[MergeMapEntry]:
     """Copy discovered user test files into generated_tests/ under `user_*` names.
 
     Preserves original content exactly (utf-8-sig decode -> utf-8 write),
     refuses traversal/symlink escapes, and treats an already-copied identical
-    file as idempotent. Returns the copied (generated_tests-relative) names.
+    file as idempotent. Returns one merge-map record per merged file binding
+    the executed name to its true source path/asset id and the hash of the
+    exact bytes on disk. Provenance is never inferred from the name.
     """
-    copied: list[str] = []
+    entries: list[MergeMapEntry] = []
     planned: set[str] = set()
     for rel in sorted(set(test_rel_paths)):
         src = _resolve_contained_source(source_root, rel)
@@ -413,8 +425,20 @@ def _merge_user_tests(
         dest = gen_dir / name
         if not dest.exists():
             dest.write_text(content, encoding="utf-8")
-        copied.append(name)
-    return sorted(set(copied))
+        # Hash the on-disk bytes: text-mode writes may translate newlines and
+        # reuse may pick up an existing identical file, so encoding the decoded
+        # string would not bind what actually executes.
+        merged_bytes = dest.read_bytes()
+        entries.append(
+            MergeMapEntry(
+                merged_name=name,
+                source_rel_path=rel,
+                asset_id=compute_asset_id(project_id, ASSET_ORIGIN_USER, rel),
+                content_sha256=hashlib.sha256(merged_bytes).hexdigest(),
+            )
+        )
+    entries.sort(key=lambda entry: entry.merged_name)
+    return entries
 
 
 def _exec_plan(ws: Path, project_id: str):
@@ -446,19 +470,54 @@ def _exec_generate(ws: Path, project_id: str):
         raise FileNotFoundError("No profile result. Profile must succeed first.")
     profile = ProjectProfile.model_validate_json(raw_pr)
     result = generate_test_scaffolds(plan, codemap, profile)
+    # M17-C1: optional AI-assisted augmentation. Additive only (separate
+    # test_ai_*.py files through the deterministic renderer); any failure
+    # keeps the deterministic result with a warning. AI files flow through
+    # write_generated_files below, so they face the same sandbox execution
+    # as deterministic files — raw model text is never written or run.
+    try:
+        from app.services import ai_testgen as ai_gen
+
+        result.warnings.extend(
+            ai_gen.apply_ai_suggestions(
+                result, plan, codemap, profile,
+                _source_root(ws, project_id),
+            )
+        )
+    except Exception as exc:  # fail-safe: deterministic baseline stands
+        result.warnings.append(f"AI test suggestion skipped: {exc}")
     write_generated_files(result, ws)
     # Merge the user's OWN discovered test files into the executed suite so
     # their behavioral assertions actually run (and can reach M9/M11). The
     # merge happens before persistence so the artifact records what executed.
-    result.merged_user_files = _merge_user_tests(
+    result.merge_map = _merge_user_tests(
         ingestion.project_dir(ws, project_id) / "generated_tests",
         _source_root(ws, project_id),
         [tf.file_path for tf in codemap.test_functions],
+        project_id,
     )
+    result.merged_user_files = [entry.merged_name for entry in result.merge_map]
     _ensure_pytest_collection(ingestion.project_dir(ws, project_id) / "generated_tests")
+    ingestion.validate_merge_map(
+        project_id, result.merged_user_files, result.merge_map
+    )
+    ingestion.validate_generation_ledger(result.files, result.generation_ledger)
+    merged_only = not result.files and bool(result.merged_user_files)
+    if merged_only:
+        # The planner may legitimately produce zero new specs when the target is
+        # already covered by two or more user tests. Executing the merged user
+        # suite is then meaningful, so the empty-generation guard must only
+        # fail when there is no executable file at all. The execute stage still
+        # rejects a suite that collects zero tests.
+        result.warnings.append(
+            "No new test specifications were generated; executing existing "
+            f"user test files merged into the suite: {result.merged_user_files}"
+        )
     ingestion.save_test_generation(ws, result.model_dump_json())
     warnings = list(result.warnings)
     if not result.files:
+        if merged_only:
+            return (STAGE_SUCCESS, _created(result), "", warnings)
         # Empty generation is NOT semantic success for the autonomous pipeline:
         # zero test files would make the subsequent execution vacuous. Fail
         # closed here (record reason carries the detail) instead of silently
@@ -516,11 +575,48 @@ def _exec_diagnose(ws: Path, project_id: str):
     )
 
 
+def _refresh_generation_ledger(ws: Path, project_id: str) -> None:
+    """Re-bind the P3 generation ledger after the improve stage rewrote files.
+
+    The improve stage legitimately rewrites platform-generated test files
+    after generation (M8). The ledger must record the exact bytes at that
+    write moment, or the P6 execution-content binding will (correctly) treat
+    every improved file as stale and downgrade all candidates to Strategy A.
+    Only hashes of ledger-covered files are refreshed, and only when the
+    on-disk bytes differ; any unreadable artifact or validation failure
+    leaves the persisted records unchanged (fail closed).
+    """
+    try:
+        raw = ingestion.read_test_generation(ws, project_id)
+        if raw is None:
+            return
+        result = TestGenerationResult.model_validate_json(raw)
+        gen_dir = ingestion.project_dir(ws, project_id) / "generated_tests"
+        changed = False
+        for entry in result.generation_ledger:
+            try:
+                digest = hashlib.sha256(
+                    (gen_dir / entry.tests_rel_path).read_bytes()
+                ).hexdigest()
+            except OSError:
+                continue
+            if digest != entry.content_sha256:
+                entry.content_sha256 = digest
+                changed = True
+        if not changed:
+            return
+        ingestion.validate_generation_ledger(result.files, result.generation_ledger)
+        ingestion.save_test_generation(ws, result.model_dump_json())
+    except Exception:
+        return  # fail closed: stale records keep the Strategy A fallback
+
+
 def _exec_improve(ws: Path, project_id: str):
     from app.services.improvement import improve_project as run_improve
 
     result = run_improve(project_id, ws)
     ingestion.save_improvement(ws, result.model_dump_json())
+    _refresh_generation_ledger(ws, project_id)
     if result.status in (IMPROVE_NO_CHANGE, IMPROVE_BLOCKED):
         # M8's `blocked` means no evidence-supported change could be applied:
         # every attempted finding was refused (insufficient evidence, non-
@@ -586,6 +682,15 @@ def _exec_approve(ws: Path, project_id: str):
     else:
         status = STAGE_FAILED
     fv = result.final_validation.status if result.final_validation else ""
+    if (
+        status == STAGE_APPROVED
+        and result.status == REPAIR_APPLIED
+        and fv == FINAL_VALIDATION_UNAVAILABLE
+    ):
+        # Applied, but final validation could not run (interrupted or Docker
+        # unavailable): report the stage as unavailable so the existing Resume
+        # path re-runs it — a validation retry only, never a re-apply.
+        status = STAGE_UNAVAILABLE
     return (status, _created(result), f"approval status={result.status}, final_validation={fv}", list(result.reasons))
 
 
@@ -670,6 +775,116 @@ def _enter_gate(state: PipelineState, gate: str, actions, reason: str) -> None:
     state.user_decision_required = True
     state.available_actions = list(actions)
     state.reason = reason
+
+
+def _final_validation_remaining(rp: dict) -> list[str] | None:
+    """Sorted failing-test ids from final validation, or None if unknowable.
+
+    Identity-based (never bare counts): the repair loop compares these sets
+    across rounds to detect real progress. Returns None when the stored
+    execution result is missing or unparseable so callers fail closed.
+    """
+    from app.models.execution import TestExecutionResult
+    from app.services.repair import _parse_test_statuses
+
+    fv = (rp or {}).get("final_validation", {}) or {}
+    raw = fv.get("execution_result")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        statuses = _parse_test_statuses(TestExecutionResult.model_validate(raw))
+    except Exception:
+        return None
+    return sorted(
+        t for t, s in statuses.items() if s in ("failed", "error")
+    )
+
+
+def _final_validation_test_kinds(rp: dict) -> dict[str, str]:
+    """Per-test classifications persisted with the final-validation run.
+
+    Returns {} when the execution result or its kinds map is missing /
+    unreadable; consumers must then treat every failing test as behavioral.
+    """
+    from app.models.execution import TestExecutionResult
+
+    fv = (rp or {}).get("final_validation", {}) or {}
+    raw = fv.get("execution_result")
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        return dict(TestExecutionResult.model_validate(raw).test_kinds)
+    except Exception:
+        return {}
+
+
+def _user_authored_failing_tests(rp: dict) -> set[str]:
+    """Bare names of failing tests whose rows live in user-authored files.
+
+    Pytest allows the same function name in different files, so the
+    name-keyed kinds map cannot tell a generated test from a user contract
+    test with a colliding name. When per-test rows positively show a
+    failure inside a ``user_test_*.py`` file, that name must never be
+    tolerated. Missing or unreadable rows yield an empty set: the kind
+    lookup alone decides, exactly as before this check existed.
+    """
+    from app.models.execution import TestExecutionResult
+
+    fv = (rp or {}).get("final_validation", {}) or {}
+    raw = fv.get("execution_result")
+    if not isinstance(raw, dict):
+        return set()
+    try:
+        result = TestExecutionResult.model_validate(raw)
+    except Exception:
+        return set()
+    names: set[str] = set()
+    for file_result in result.file_results:
+        if not Path(file_result.file_path).name.startswith("user_test_"):
+            continue
+        for row in file_result.test_functions:
+            if row.status in ("failed", "error"):
+                names.add(row.test_function.split("[", 1)[0])
+    return names
+
+
+def _split_final_validation_failures(rp: dict) -> tuple[list[str] | None, list[str]]:
+    """Split final-validation failures into (actionable, tolerated).
+
+    Tolerated means the failing test is POSITIVELY classified from its own
+    source as an incomplete scaffold placeholder or a non-behavioral smoke
+    call — tests that cannot verify behavior by construction. Everything
+    else (behavioral tests, unclassified or user-authored tests, unreadable
+    evidence) stays actionable so the gate fails closed. A name that
+    positively shows a failing row in a ``user_test_*.py`` file is always
+    actionable, even when a generated test with the same function name was
+    classified as a scaffold or smoke call (pytest permits such collisions).
+    Returns (None, []) when the failing set itself is unknowable.
+    """
+    from app.services.test_classification import (
+        KIND_INCOMPLETE_SCAFFOLD,
+        KIND_NON_BEHAVIORAL,
+    )
+
+    remaining = _final_validation_remaining(rp)
+    if remaining is None:
+        return None, []
+    kinds = _final_validation_test_kinds(rp)
+    user_failures = _user_authored_failing_tests(rp)
+    actionable: list[str] = []
+    tolerated: list[str] = []
+    for name in remaining:
+        if name.split("[", 1)[0] in user_failures:
+            actionable.append(name)
+            continue
+        kind = kinds.get(name)
+        if kind is None and "[" in name:
+            kind = kinds.get(name.split("[", 1)[0])
+        if kind in (KIND_INCOMPLETE_SCAFFOLD, KIND_NON_BEHAVIORAL):
+            tolerated.append(name)
+        else:
+            actionable.append(name)
+    return sorted(actionable), sorted(tolerated)
 
 
 def _complete(state: PipelineState, reason: str) -> None:
@@ -813,17 +1028,168 @@ def _next_action(state: PipelineState, ws: Path):
             fv = (rp or {}).get("final_validation", {})
             fv_status = fv.get("status") if isinstance(fv, dict) else ""
             if fv_status == FINAL_VALIDATION_PASSED:
-                return ("complete", "Repair applied and final validation passed; pipeline complete.")
+                from app.services.repair import settled_acknowledged_diagnostics
+
+                actionable, tolerated = _split_final_validation_failures(rp or {})
+                settled = settled_acknowledged_diagnostics(
+                    ws, state.project_id, rp or {}
+                )
+                if settled and actionable:
+                    actionable = [n for n in actionable if n not in settled]
+                return _route_after_approval(
+                    state, actionable, tolerated,
+                    settled=sorted(settled), repair_artifact=rp or {},
+                )
             if fv_status == FINAL_VALIDATION_FAILED:
                 return ("stop", PIPELINE_FAILED, "Repair applied but final validation failed.")
             if fv_status == FINAL_VALIDATION_UNAVAILABLE:
                 return ("stop", PIPELINE_UNAVAILABLE, "Repair applied but final validation is unavailable.")
             return ("complete", "Repair applied; final validation outcome not recorded.")
+        if status == STAGE_UNAVAILABLE:
+            return (
+                "stop", PIPELINE_UNAVAILABLE,
+                "Repair applied but final validation is unavailable; "
+                "Resume re-runs final validation without re-applying.",
+            )
         if status == STAGE_REJECTED:
             return ("stop", PIPELINE_REJECTED, "Repair approval rejected by user; source unchanged.")
         return _stop_from_status(state, stage, status)
 
     return ("stop", PIPELINE_FAILED, f"Unreachable stage in history: {stage!r}/{status!r}.")
+
+
+def _repair_round_record(
+    state: PipelineState,
+    remaining: list[str] | None,
+    tolerated: list[str],
+    repair_artifact: dict | None,
+) -> None:
+    """Append one RepairRoundRecord describing the round just closed.
+
+    Extraction is best-effort from the persisted repair artifact: a missing
+    or unreadable artifact records the round with zeroed counters instead of
+    failing the routing decision (counters are reporting, never gates).
+    """
+    from app.models.pipeline import RepairRoundRecord
+
+    rp = repair_artifact or {}
+    batch = rp.get("selected_batch")
+    if isinstance(batch, list) and batch:
+        candidates = [c for c in batch if isinstance(c, dict)]
+    else:
+        selected = rp.get("selected_candidate")
+        candidates = [selected] if isinstance(selected, dict) else []
+    candidate_ids = [str(c.get("candidate_id", "")) for c in candidates if c.get("candidate_id")]
+    source_files = sorted({str(c.get("file_path", "")) for c in candidates if c.get("file_path")})
+    attempts = rp.get("attempts")
+    attempts_count = len(attempts) if isinstance(attempts, list) else 0
+    passed_tests = 0
+    failed_tests = 0
+    fv = rp.get("final_validation")
+    raw_exec = fv.get("execution_result") if isinstance(fv, dict) else None
+    summary = raw_exec.get("summary") if isinstance(raw_exec, dict) else None
+    if isinstance(summary, dict):
+        passed_tests = int(summary.get("passed", 0) or 0)
+        failed_tests = int(summary.get("failed", 0) or 0)
+    state.repair_round_history.append(RepairRoundRecord(
+        round=state.current_repair_round,
+        candidate_ids=candidate_ids,
+        source_files=source_files,
+        candidate_attempts=attempts_count,
+        remaining_failures=list(remaining or []),
+        tolerated_failures=list(tolerated),
+        passed_tests=passed_tests,
+        failed_tests=failed_tests,
+        stopping_reason=state.stopping_reason,
+    ))
+
+
+def _route_after_approval(
+    state: PipelineState,
+    remaining: list[str] | None,
+    tolerated: list[str] | None = None,
+    settled: list[str] | None = None,
+    repair_artifact: dict | None = None,
+) -> tuple[str, ...]:
+    """Decide the next step after an approved+applied repair.
+
+    The just-applied repair closes the current round: counters increment
+    first, so `current_repair_round` counts applied repairs and never
+    exceeds `maximum_repair_rounds`. Returns ("stage", "execute") to open
+    a new repair round, or ("complete", reason) to finish. `remaining` is
+    the sorted ACTIONABLE failing-test identity set from sandbox final
+    validation (None = unreadable evidence); `tolerated` holds failures
+    positively classified as incomplete scaffolds / non-behavioral smoke
+    calls; `settled` holds failures positively matched to acknowledged
+    generated-test diagnostics under the recorded trusted policy. Tolerated
+    and settled failures are surfaced in `tolerated_test_failures`, never
+    counted as passing, and never let `all_tests_passed` become True.
+    `repair_artifact` (the persisted repair result) feeds the per-round
+    history record; it is optional so pure routing callers stay unchanged.
+
+    Rules, in order:
+    - unreadable evidence -> finish WITHOUT claiming test success;
+    - no actionable, tolerated, or settled failures -> finish successfully;
+    - no actionable failures -> finish WITHOUT claiming test success
+      (settled-only uses `acknowledged_generated_diagnostics`);
+    - rounds exhausted -> finish WITHOUT claiming test success;
+    - identical failure set to the previous round -> no progress -> finish;
+    - otherwise open a new round (full re-execution on patched source).
+    """
+    tolerated = list(tolerated or [])
+    settled = [n for n in (settled or []) if n not in tolerated]
+    accounted = tolerated + settled
+    state.current_repair_round += 1
+    state.repairs_applied += 1
+    state.tolerated_test_failures = accounted
+    if remaining is not None and not remaining and not accounted:
+        state.all_tests_passed = True
+        state.stopping_reason = ""
+        _repair_round_record(state, remaining, accounted, repair_artifact)
+        return ("complete", "Repair applied and final validation passed; pipeline complete.")
+    if remaining is not None and not remaining:
+        state.all_tests_passed = False
+        if not tolerated:
+            state.stopping_reason = "acknowledged_generated_diagnostics"
+            _repair_round_record(state, remaining, accounted, repair_artifact)
+            return ("complete", f"Repair applied; {len(settled)} failing test(s) are "
+                                "recorded generated-test diagnostics covered by the "
+                                "acknowledged trusted-policy decision. No actionable "
+                                "behavioral failures remain; they are NOT counted as "
+                                "passing.")
+        state.stopping_reason = "tolerated_incomplete_tests"
+        _repair_round_record(state, remaining, accounted, repair_artifact)
+        return ("complete", f"Repair applied; {len(tolerated)} failing test(s) are "
+                            "incomplete scaffolds or non-behavioral smoke calls and "
+                            f"{len(settled)} are acknowledged generated-test diagnostics. "
+                            "No actionable behavioral failures remain; the tolerated "
+                            "failures are NOT counted as passing.")
+    if remaining is None:
+        state.all_tests_passed = False
+        state.stopping_reason = "inconclusive_evidence"
+        _repair_round_record(state, remaining, accounted, repair_artifact)
+        return ("complete", "Repair applied; final validation passed but remaining-test "
+                            "evidence is unreadable — treating the test outcome as incomplete.")
+    if state.current_repair_round >= state.maximum_repair_rounds:
+        state.all_tests_passed = False
+        state.stopping_reason = "iteration_limit"
+        state.last_round_remaining_failures = remaining
+        _repair_round_record(state, remaining, accounted, repair_artifact)
+        return ("complete", f"Repair rounds exhausted ({state.current_repair_round}/"
+                            f"{state.maximum_repair_rounds}); {len(remaining)} test(s) "
+                            "still failing. Not all tests pass.")
+    if remaining == state.last_round_remaining_failures and state.last_round_remaining_failures:
+        state.all_tests_passed = False
+        state.stopping_reason = "no_progress"
+        state.last_round_remaining_failures = remaining
+        _repair_round_record(state, remaining, accounted, repair_artifact)
+        return ("complete", "Applied repair produced an identical failing-test set; "
+                            "no progress justifies another round. Not all tests pass.")
+    state.last_round_remaining_failures = remaining
+    state.all_tests_passed = False
+    state.stopping_reason = ""
+    _repair_round_record(state, remaining, accounted, repair_artifact)
+    return ("stage", "execute")
 
 
 def _stop_from_status(state: PipelineState, stage: str, status: str):
@@ -862,7 +1228,7 @@ def _advance(state: PipelineState, ws: Path) -> None:
 def start_pipeline(project_id: str, workspace: Path | None = None) -> PipelineState:
     """Create (if absent) and advance the pipeline. Idempotent."""
     ws = workspace if workspace is not None else config.WORKSPACE_DIR
-    ingestion.read_meta(ws, project_id)  # raises 404 for unknown project
+    meta = ingestion.read_meta(ws, project_id)  # raises 404 for unknown project
     with _project_lock(project_id):
         existing = _load(ws, project_id)
         if existing is not None:
@@ -876,10 +1242,15 @@ def start_pipeline(project_id: str, workspace: Path | None = None) -> PipelineSt
                 config.AUTO_IMPROVEMENT_MAX_ROUNDS,
                 config.AUTO_IMPROVEMENT_MAX_ROUNDS_HARD_MAX,
             ),
+            maximum_repair_rounds=min(
+                config.AUTO_REPAIR_MAX_ROUNDS,
+                config.AUTO_REPAIR_MAX_ROUNDS_HARD_MAX,
+            ),
         )
         state.stage_history.append(StageRecord(
             stage="upload", status=STAGE_SUCCESS, start_time=_now(), end_time=_now(),
             reason="Upload succeeded; pipeline started.",
+            warnings=list(meta.warnings),
         ))
         state.completed_stages.append("upload")
         _persist(ws, state)
@@ -900,6 +1271,23 @@ def get_pipeline(project_id: str, workspace: Path | None = None) -> PipelineStat
         return state
 
 
+def _resume_needs_validation_retry(state: PipelineState, ws: Path) -> bool:
+    """A pre-5G approve record can be APPROVED while the recorded final
+    validation is unavailable. Re-running the approve stage retries final
+    validation only (``approve_repair`` refuses to re-apply an applied patch,
+    Phase 5G P4). Corrupt or unreadable artifacts keep the existing stop
+    behavior — resume must never act on unverifiable evidence."""
+    tail = state.stage_history[-1] if state.stage_history else None
+    if tail is None or tail.stage != "approve" or tail.status != STAGE_APPROVED:
+        return False
+    artifact, corrupt = _artifact_corruptible(ws, state.project_id, "repair")
+    if corrupt or artifact is None:
+        return False
+    fv = artifact.get("final_validation", {})
+    fv_status = fv.get("status") if isinstance(fv, dict) else ""
+    return fv_status == FINAL_VALIDATION_UNAVAILABLE
+
+
 def resume_pipeline(project_id: str, workspace: Path | None = None) -> PipelineState:
     """Retry the last failed/unavailable stage, then continue the chain.
 
@@ -918,6 +1306,11 @@ def resume_pipeline(project_id: str, workspace: Path | None = None) -> PipelineS
         tail = state.stage_history[-1] if state.stage_history else None
         if tail is not None and tail.status in (STAGE_FAILED, STAGE_UNAVAILABLE):
             _run_stage(state, tail.stage, ws)
+        elif _resume_needs_validation_retry(state, ws):
+            # Legacy pre-5G state: approval recorded APPROVED but final
+            # validation is unavailable. Re-running the stage performs a
+            # validation-only retry; the patch is never applied twice.
+            _run_stage(state, "approve", ws)
         _advance(state, ws)
         _persist(ws, state)
         return state
@@ -990,11 +1383,43 @@ def decide_approve(project_id: str, workspace: Path | None = None) -> PipelineSt
     with _project_lock(project_id):
         state = _require(ws, project_id)
         _require_gate(state, GATE_APPROVAL)
+        from app.services.repair import ensure_approval_acknowledgement
+
+        # Design 02 §2.4 step 6: refuse a missing/stale acknowledgement BEFORE
+        # any stage runs, so the conflict (409) is returned with the pipeline
+        # state untouched instead of a failed stage record. Recovery
+        # conditions take precedence inside the helper, exactly as they do in
+        # the approval business logic.
+        ensure_approval_acknowledgement(project_id, ws)
         _run_stage(state, "approve", ws)
         _advance(state, ws)
         _persist(ws, state)
         log_event(
             logger, logging.INFO, "pipeline_action_approved",
+            project_id=state.project_id,
+        )
+        return state
+
+
+def decide_acknowledge(
+    project_id: str, digest: str, workspace: Path | None = None,
+) -> PipelineState:
+    """Explicit USER ACKNOWLEDGEMENT of generated-test diagnostics (§2.4).
+
+    Gate-aware: only permitted at ``awaiting_repair_approval``. Records the
+    server-validated acknowledgement on the pending repair artifact under the
+    per-project lock and returns the (unchanged) pipeline state — the gate,
+    the approval ordering, and every other stage stay exactly as they are.
+    """
+    ws = workspace if workspace is not None else config.WORKSPACE_DIR
+    with _project_lock(project_id):
+        state = _require(ws, project_id)
+        _require_gate(state, GATE_APPROVAL)
+        from app.services.repair import acknowledge_repair
+
+        acknowledge_repair(project_id, digest, ws)
+        log_event(
+            logger, logging.INFO, "pipeline_repair_acknowledged",
             project_id=state.project_id,
         )
         return state

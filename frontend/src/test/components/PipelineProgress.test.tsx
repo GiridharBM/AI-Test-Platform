@@ -130,4 +130,46 @@ describe('PipelineProgress', () => {
     expect(screen.queryByText(/^Outcome:/)).toBeNull()
     expect(screen.queryByText('Waiting for a decision')).toBeNull()
   })
+
+  it('marks a failed stage as failed without stage statuses default', () => {
+    render(
+      <PipelineProgress
+        currentStage="failed"
+        completedStages={['profile', 'discover', 'plan']}
+        overallStatus="failed"
+        stageStatuses={{ generate: 'failed' }}
+      />,
+    )
+    expect(screen.getByLabelText('Generate: failed')).toBeDefined()
+    expect(screen.getByText('failed')).toBeDefined()
+  })
+
+  it('marks a blocked stage with its recorded status word', () => {
+    render(
+      <PipelineProgress
+        currentStage="failed"
+        completedStages={['profile']}
+        overallStatus="blocked"
+        stageStatuses={{ discover: 'blocked' }}
+      />,
+    )
+    expect(screen.getByLabelText('Discover: blocked')).toBeDefined()
+  })
+
+  it('keeps completed and active labels readable on the light theme', () => {
+    render(
+      <PipelineProgress
+        currentStage="generating"
+        completedStages={['profile', 'discover', 'plan']}
+      />,
+    )
+    const doneStep = screen.getByLabelText('Profile: done')
+    expect(doneStep.textContent).toContain('Profile')
+    const activeStep = screen.getByLabelText('Generate: in progress')
+    expect(activeStep.textContent).toContain('Generate')
+    // Readability lock: labels use ink tones, never the old faint slate-200.
+    for (const step of [doneStep, activeStep]) {
+      expect(step.innerHTML).not.toContain('text-slate-200')
+    }
+  })
 })

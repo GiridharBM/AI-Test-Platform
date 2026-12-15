@@ -284,6 +284,65 @@ class TestRepairApproveEndpoint:
         assert body["final_validation"]["status"] == "passed"
         assert src_f.read_text(encoding="utf-8") == "def add(a, b):\n    return a + b\n"
 
+    def test_corrupt_repair_evidence_returns_409(self, tmp_path):
+        pid = _register_project(tmp_path)
+        _write_meta(pid)
+        p = Path(config.WORKSPACE_DIR) / pid / ".meta" / "repair.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{not valid json", encoding="utf-8")
+        resp = client.post(f"/api/projects/{pid}/repair/approve")
+        assert resp.status_code == 409
+        assert "corrupt" in resp.json()["detail"].lower()
+
+    def test_corrupt_transaction_journal_returns_409(self, tmp_path):
+        from app.models.repair import RepairResult
+
+        pid = _register_project(tmp_path)
+        _write_meta(pid)
+        src_f = _write_source(pid, "def add(a, b):\n    return a - b\n")
+        ingestion.save_repair(
+            config.WORKSPACE_DIR,
+            RepairResult(project_id=pid, created_at=NOW).model_dump_json())
+        jp = Path(config.WORKSPACE_DIR) / pid / ".meta" / "repair_transaction.json"
+        jp.write_text("{not valid json", encoding="utf-8")
+        resp = client.post(f"/api/projects/{pid}/repair/approve")
+        assert resp.status_code == 409
+        detail = resp.json()["detail"].lower()
+        assert "journal" in detail and "corrupt" in detail
+        # Corrupt interruped-application evidence never authorizes a write and
+        # is preserved for inspection.
+        assert src_f.read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+        assert jp.read_text(encoding="utf-8") == "{not valid json"
+
+    def test_unsupported_journal_version_returns_409(self, tmp_path):
+        from app.models.repair import (
+            RepairResult,
+            RepairTransaction,
+            RepairTransactionFile,
+        )
+
+        pid = _register_project(tmp_path)
+        _write_meta(pid)
+        src_f = _write_source(pid, "def add(a, b):\n    return a - b\n")
+        ingestion.save_repair(
+            config.WORKSPACE_DIR,
+            RepairResult(project_id=pid, created_at=NOW).model_dump_json())
+        tx = RepairTransaction(
+            schema_version=2, project_id=pid, candidate_ids=["c1"],
+            files=[RepairTransactionFile(
+                rel_path="calc.py",
+                original_content="def add(a, b):\n    return a - b\n",
+                replacement_content="def add(a, b):\n    return a + b\n",
+                candidate_ids=["c1"])],
+            created_at=NOW)
+        jp = Path(config.WORKSPACE_DIR) / pid / ".meta" / "repair_transaction.json"
+        jp.write_text(tx.model_dump_json(), encoding="utf-8")
+        resp = client.post(f"/api/projects/{pid}/repair/approve")
+        assert resp.status_code == 409
+        assert "schema version" in resp.json()["detail"].lower()
+        assert src_f.read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+        assert jp.is_file()
+
 
 class TestGetProjectRepair:
     def test_repair_populated_in_project_details(self, tmp_path):

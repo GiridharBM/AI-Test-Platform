@@ -2,15 +2,15 @@ import { STAGE_LABELS, formatTimestamp, stageStatusLabel } from '../api/labels'
 import type { StageRecord } from '../api/types'
 
 const STATUS_CLASS: Record<string, string> = {
-  success: 'bg-emerald-600/15 text-emerald-300',
-  approved: 'bg-emerald-600/15 text-emerald-300',
-  failed: 'bg-red-600/15 text-red-300',
-  blocked: 'bg-amber-600/15 text-amber-300',
-  rejected: 'bg-red-600/15 text-red-300',
-  unavailable: 'bg-slate-700/60 text-slate-300',
-  skipped: 'bg-slate-700/60 text-slate-300',
-  exhausted: 'bg-amber-600/15 text-amber-300',
-  in_progress: 'bg-sky-600/15 text-sky-300',
+  success: 'bg-emerald-50 text-emerald-800',
+  approved: 'bg-emerald-50 text-emerald-800',
+  failed: 'bg-red-50 text-red-800',
+  blocked: 'bg-amber-50 text-amber-800',
+  rejected: 'bg-red-50 text-red-800',
+  unavailable: 'bg-slate-100 text-slate-600',
+  skipped: 'bg-slate-100 text-slate-600',
+  exhausted: 'bg-amber-50 text-amber-800',
+  in_progress: 'bg-sky-50 text-sky-800',
 }
 
 interface StageHistoryProps {
@@ -19,7 +19,7 @@ interface StageHistoryProps {
 
 export function StageHistory({ records }: StageHistoryProps) {
   if (records.length === 0) {
-    return <p className="text-sm text-slate-400">No stage history recorded yet.</p>
+    return <p className="text-sm text-slate-600">No stage history recorded yet.</p>;
   }
 
   return (
@@ -27,24 +27,24 @@ export function StageHistory({ records }: StageHistoryProps) {
       {records.map((record, index) => {
         const stageLabel = STAGE_LABELS[record.stage] ?? record.stage
         const statusLabel = stageStatusLabel(record.status)
-        const statusClass = STATUS_CLASS[record.status] ?? 'bg-slate-700/60 text-slate-300'
+        const statusClass = STATUS_CLASS[record.status] ?? 'bg-slate-100 text-slate-600'
         return (
           <li
             key={`${record.stage}-${index}`}
-            className="rounded-lg border border-slate-800 bg-slate-900 px-4 py-3"
+            className="rounded-lg border border-line bg-surface px-4 py-3"
           >
             <div className="flex flex-wrap items-center gap-2">
               <span
                 aria-label={`Step ${index + 1}`}
-                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-800 text-xs text-slate-400"
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-200 font-mono text-xs text-slate-600"
               >
                 {index + 1}
               </span>
-              <span className="font-medium">
+              <span className="font-medium text-ink">
                 {stageLabel}{' '}
-                <span className="font-mono text-xs text-slate-500">
-                  ({record.stage})
-                </span>
+              <span className="font-mono text-xs text-slate-600">
+                ({record.stage})
+              </span>
               </span>
               <span
                 className={`rounded px-2 py-0.5 text-xs ${statusClass}`}
@@ -53,22 +53,22 @@ export function StageHistory({ records }: StageHistoryProps) {
                 {statusLabel}
               </span>
             </div>
-            <p className="mt-1 text-xs text-slate-500">
-              Started {formatTimestamp(record.start_time)} · Ended{' '}
+            <p className="mt-1 text-xs text-slate-600">
+              Started {formatTimestamp(record.start_time)}, ended{' '}
               {formatTimestamp(record.end_time)}
             </p>
             {record.result_id !== '' && (
-              <p className="mt-1 text-sm text-slate-300">
+              <p className="mt-1 text-sm text-slate-700">
                 Result: {record.result_id}
               </p>
             )}
             {record.reason !== '' && (
-              <p className="mt-1 text-sm text-slate-300">
+              <p className="mt-1 text-sm text-slate-700">
                 Reason: {record.reason}
               </p>
             )}
             {record.warnings.length > 0 && (
-              <ul className="mt-1 list-inside list-disc space-y-0.5 text-sm text-amber-200/90">
+              <ul className="mt-1 list-inside list-disc space-y-0.5 text-sm text-amber-800">
                 {record.warnings.map((warning, warningIndex) => (
                   <li key={warningIndex}>{warning}</li>
                 ))}

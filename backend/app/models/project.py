@@ -19,6 +19,19 @@ OriginMode = Literal["upload", "path"]
 ComplexityLevel = Literal["Small", "Medium", "Large"]
 FileCategory = Literal["source", "test", "documentation", "configuration", "other"]
 
+# Provenance origins recorded by the trusted platform ingestion paths (P1
+# ingest manifest). Assigned from the ingestion path that created the record,
+# never derived from filenames.
+INGEST_ORIGIN_USER_UPLOAD = "user_upload"
+INGEST_ORIGIN_USER_PATH = "user_path"
+IngestOrigin = Literal[
+    "user_upload",
+    "user_path",
+    "platform_deterministic",
+    "platform_ai",
+    "unknown_legacy",
+]
+
 
 class ProjectFile(BaseModel):
     """A single scanned file (relative posix path within the project)."""
@@ -120,6 +133,43 @@ class ProjectMeta(BaseModel):
     file_count: Optional[int] = None   # upload mode only
     created_at: datetime
     profiled: bool = False
+    # Advisory layout notices from ingestion (never fatal, never a verdict).
+    warnings: list[str] = []
+
+
+class IngestManifestEntry(BaseModel):
+    """One ingested file's provenance record (P1 ingest manifest).
+
+    ``source_rel_path`` is the stored, project-source-relative posix path.
+    ``sha256`` is the server-computed hash of the exact stored bytes.
+    ``origin`` comes from the ingestion path that created the record
+    (``user_upload`` for uploads, ``user_path`` for registered local paths),
+    never from the filename.
+    """
+
+    source_rel_path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    origin: IngestOrigin
+    created_at: datetime
+
+
+class IngestManifest(BaseModel):
+    """Durable per-file ingestion provenance manifest stored under .meta/.
+
+    ``truncated`` records that some files under the ingested tree were not
+    recorded (file/size caps or unreadable files). Missing, malformed, or
+    unverifiable manifests must never grant trusted status to any test —
+    consumers fail closed on unverifiable provenance. ``schema_version`` and
+    ``truncated`` are deliberately required: omission must fail validation,
+    never silently default to a "complete" record.
+    """
+
+    schema_version: int
+    project_id: str
+    project_origin: OriginMode
+    created_at: datetime
+    truncated: bool
+    files: list[IngestManifestEntry] = Field(default_factory=list)
 
 
 class ProjectSummary(BaseModel):

@@ -31,6 +31,19 @@ class TestSpec(BaseModel):
     edge_cases: list[EdgeCase] = []
     related_tested_targets: list[str] = []
     risk_score: float = Field(ge=0.0, le=1.0)
+    # Optional complete test body (M17-C1 enhancement): function-body
+    # statements only, no def line, rendered only after strict AST
+    # validation (ai_testgen). Absent means scaffold placeholder.
+    test_body: str | None = None
+    # Explicit abstention signal (F3): the model may return a spec with no
+    # test_body plus a short machine-readable reason stating what evidence
+    # is missing. Sanitized and capped on intake; renders as a scaffold
+    # with an "abstained" warning (never as success-from-nothing).
+    abstain_reason: str | None = None
+    # Intake bookkeeping (F3, never trusted from the provider): True when
+    # this suggest round attached source evidence for the target. The
+    # service overwrites any provider-supplied value from its own context.
+    has_source_evidence: bool = False
 
 
 class TestPlanSummary(BaseModel):

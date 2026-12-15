@@ -14,16 +14,17 @@ export function DecisionCard({ projectId, state }: DecisionCardProps) {
   }
 
   return (
-    <div className="rounded-lg border border-amber-600/40 bg-amber-950/20 p-4">
-      <h3 className="text-sm font-semibold text-amber-300">
+    <div className="rounded-md border border-amber-200 bg-amber-50 p-4">
+      <h3 className="flex items-center gap-2 text-sm font-semibold text-amber-900">
+        <span aria-hidden="true" className="inline-block h-2 w-2 rotate-45 border border-amber-700" />
         Decision required
       </h3>
-      <p className="mt-1 text-sm text-amber-100/80">
+      <p className="mt-1 text-sm text-amber-900/80">
         The pipeline is waiting for a decision before the{' '}
         {currentStageLabel(state.current_stage)} stage can proceed.
       </p>
       {state.reason !== '' && (
-        <p className="mt-2 text-sm text-amber-100/80">
+        <p className="mt-2 text-sm text-amber-900/80">
           Reason: {state.reason}
         </p>
       )}

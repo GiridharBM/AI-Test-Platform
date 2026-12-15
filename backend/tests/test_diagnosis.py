@@ -398,6 +398,244 @@ class TestCodeMapLinkage:
         locs = d.link_to_codemap(cm, "test_unknown.py", "test_nope", "")
         assert locs == []
 
+    def _shopflow_codemap(self):
+        pricing = SourceModule(
+            path="pricing.py", language="Python",
+            functions=[
+                SourceFunction(
+                    name="line_total", qualified_name="line_total",
+                    file_path="pricing.py", line_start=6, line_end=9),
+                SourceFunction(
+                    name="apply_discount", qualified_name="apply_discount",
+                    file_path="pricing.py", line_start=12, line_end=19),
+            ])
+        inventory = SourceModule(
+            path="inventory.py", language="Python",
+            functions=[SourceFunction(
+                name="has_stock", qualified_name="has_stock",
+                file_path="inventory.py", line_start=4, line_end=8)])
+        return _mk_codemap(
+            source_modules=[pricing, inventory],
+            test_mappings=[
+                TestMapping(
+                    test_function="test_line_total_multiplies_price_by_quantity",
+                    test_file="tests/test_pricing_contract.py",
+                    source_target="line_total", source_file="pricing.py",
+                    confidence=0.5, method="name_similarity"),
+                TestMapping(
+                    test_function="test_apply_discount_subtracts_discount",
+                    test_file="tests/test_pricing_contract.py",
+                    source_target="apply_discount", source_file="pricing.py",
+                    confidence=0.5, method="name_similarity"),
+                TestMapping(
+                    test_function="test_has_stock_when_exactly_enough",
+                    test_file="tests/test_inventory_contract.py",
+                    source_target="has_stock", source_file="inventory.py",
+                    confidence=0.5, method="name_similarity"),
+            ])
+
+    def test_mapping_linkage_through_user_prefix(self):
+        cm = self._shopflow_codemap()
+        locs = d.link_to_codemap(
+            cm, "user_test_pricing_contract.py",
+            "test_apply_discount_subtracts_discount", "")
+        assert [loc.qualified_name for loc in locs] == ["apply_discount"]
+        assert locs[0].source_file == "pricing.py"
+
+    def test_mapping_linkage_strips_pytest_param_suffix(self):
+        cm = self._shopflow_codemap()
+        locs = d.link_to_codemap(
+            cm, "user_test_pricing_contract.py",
+            "test_line_total_multiplies_price_by_quantity[10.0-3-30.0]", "")
+        assert [loc.qualified_name for loc in locs] == ["line_total"]
+
+    def test_failed_assertion_links_to_source_function(self):
+        cm = self._shopflow_codemap()
+        tb = ("user_test_pricing_contract.py:17: in "
+              "test_line_total_multiplies_price_by_quantity\n"
+              "    assert line_total(unit_price, quantity) == expected\n"
+              "E   assert 13.0 == 30.0\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_pricing_contract.py",
+            "test_line_total_multiplies_price_by_quantity[10.0-3-30.0]", tb)
+        assert locs
+        assert all(loc.source_file == "pricing.py" for loc in locs)
+        assert "line_total" in [loc.qualified_name for loc in locs]
+
+    def test_no_linkage_when_evidence_insufficient(self):
+        cm = self._shopflow_codemap()
+        locs = d.link_to_codemap(
+            cm, "user_test_unknown.py", "test_mystery[1]", "")
+        assert locs == []
+
+    def test_no_false_attribution_to_unrelated_function(self):
+        cm = self._shopflow_codemap()
+        locs = d.link_to_codemap(
+            cm, "user_test_pricing_contract.py",
+            "test_apply_discount_subtracts_discount", "")
+        assert locs
+        assert {loc.qualified_name for loc in locs} == {"apply_discount"}
+        assert all(loc.source_file == "pricing.py" for loc in locs)
+
+    # ── Direct call evidence from the failure body ──────────────────────
+
+    def _erp_codemap(self, with_order_mapping: bool = False):
+        """Codmap without name-similarity mappings for user contract tests."""
+
+        def fn(name, path, ls, le):
+            return SourceFunction(
+                name=name, qualified_name=name,
+                file_path=path, line_start=ls, line_end=le)
+
+        modules = [
+            SourceModule(path="inventory.py", language="Python", functions=[
+                fn("can_fulfill", "inventory.py", 4, 8)]),
+            SourceModule(path="promotions.py", language="Python", functions=[
+                fn("discount_amount", "promotions.py", 5, 9),
+                fn("apply_discount", "promotions.py", 12, 17)]),
+            SourceModule(path="shipping.py", language="Python", functions=[
+                fn("shipping_cost", "shipping.py", 8, 13)]),
+            SourceModule(path="orders.py", language="Python", functions=[
+                fn("order_total", "orders.py", 6, 12)]),
+        ]
+        mappings = []
+        if with_order_mapping:
+            mappings.append(TestMapping(
+                test_function="test_order_total_with_discount",
+                test_file="tests/test_orders_contract.py",
+                source_target="order_total", source_file="orders.py",
+                confidence=0.5, method="name_similarity"))
+        return _mk_codemap(source_modules=modules, test_mappings=mappings)
+
+    def test_call_evidence_links_fulfillment_assertion_without_mapping(self):
+        cm = self._erp_codemap()
+        tb = (
+            "user_test_inventory_contract.py:10: in "
+            "test_fulfills_when_stock_exactly_matches_request\n"
+            "    assert can_fulfill(4, 4) is True\n"
+            "E   assert False is True\n"
+            "E    +  where False = can_fulfill(4, 4)\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_inventory_contract.py",
+            "test_fulfills_when_stock_exactly_matches_request", tb)
+        assert [(x.qualified_name, x.source_file, x.confidence)
+                for x in locs] == [("can_fulfill", "inventory.py", 0.7)]
+
+    def test_call_evidence_links_discount_assertion_to_called_function(self):
+        cm = self._erp_codemap()
+        tb = (
+            "user_test_promotions_contract.py:8: in "
+            "test_discount_is_subtracted\n"
+            "    assert apply_discount(100.0, 10.0) == 90.0\n"
+            "E   assert 110.0 == 90.0\n"
+            "E    +  where 110.0 = apply_discount(100.0, 10.0)\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_promotions_contract.py",
+            "test_discount_is_subtracted", tb)
+        # The sibling `discount_amount` is never implied: only the called
+        # function is linked.
+        assert [(x.qualified_name, x.confidence)
+                for x in locs] == [("apply_discount", 0.7)]
+
+    def test_call_evidence_links_shipping_threshold_assertion(self):
+        cm = self._erp_codemap()
+        tb = (
+            "user_test_shipping_contract.py:14: in "
+            "test_shipping_at_threshold_is_free\n"
+            "    assert shipping_cost(40.0) == 0.0\n"
+            "E   assert 40.0 == 0.0\n"
+            "E    +  where 40.0 = shipping_cost(40.0)\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_shipping_contract.py",
+            "test_shipping_at_threshold_is_free", tb)
+        assert [(x.qualified_name, x.confidence)
+                for x in locs] == [("shipping_cost", 0.7)]
+
+    def test_order_total_assertion_links_called_function_and_keeps_best(
+            self):
+        cm = self._erp_codemap(with_order_mapping=True)
+        tb = (
+            "user_test_orders_contract.py:22: in "
+            "test_order_total_with_discount\n"
+            "    assert order_total(\n"
+            "E   AssertionError: assert 158.8 == 137.2\n"
+            "E    +  where 158.8 = order_total([{'unit_price': 100.0, "
+            "'quantity': 1}], discount_rate=0.1, tax_rate=0.08)\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_orders_contract.py",
+            "test_order_total_with_discount", tb)
+        # Call evidence links the function actually invoked (not the kwarg
+        # names) and upgrades — never downgrades — the weaker name-similarity
+        # mapping pointing at the same location.
+        assert [(x.qualified_name, x.source_file, x.confidence)
+                for x in locs] == [("order_total", "orders.py", 0.7)]
+
+    def test_call_evidence_links_multiple_called_functions(self):
+        cm = self._erp_codemap()
+        tb = ("    assert order_total(100.0, 2) == shipping_cost(200.0)\n"
+              "E   assert 200.0 == 0.0\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_mixed_contract.py", "test_mixed", tb)
+        assert [(x.qualified_name, x.confidence) for x in locs] == [
+            ("order_total", 0.7), ("shipping_cost", 0.7)]
+
+    def test_ambiguous_call_name_is_never_linked(self):
+        cm = _mk_codemap(source_modules=[
+            SourceModule(path="utils.py", language="Python", functions=[
+                SourceFunction(
+                    name="process", qualified_name="process",
+                    file_path="utils.py", line_start=1, line_end=3)]),
+            SourceModule(path="io_tools.py", language="Python", functions=[
+                SourceFunction(
+                    name="process", qualified_name="process",
+                    file_path="io_tools.py", line_start=1, line_end=3)]),
+        ])
+        tb = "    assert process(1) == 2\nE   assert 3 == 2\n"
+        locs = d.link_to_codemap(
+            cm, "user_test_helpers_contract.py", "test_process_helper", tb)
+        assert locs == []
+
+    def test_call_names_inside_string_literals_are_not_linked(self):
+        cm = self._erp_codemap()
+        tb = ("    assert result == \"call can_fulfill(4, 4)\"\n"
+              "E   assert 'x' == 'call can_fulfill(4, 4)'\n")
+        locs = d.link_to_codemap(
+            cm, "user_test_notes_contract.py", "test_notes", tb)
+        assert locs == []
+
+    def test_call_evidence_deterministic_across_runs(self):
+        cm = self._erp_codemap()
+        tb = (
+            "user_test_inventory_contract.py:10: in "
+            "test_fulfills_when_stock_exactly_matches_request\n"
+            "    assert can_fulfill(4, 4) is True\n"
+            "E   assert False is True\n"
+            "E    +  where False = can_fulfill(4, 4)\n")
+        first = [(x.source_file, x.line_start, x.line_end, x.qualified_name,
+                  x.confidence)
+                 for x in d.link_to_codemap(
+                     cm, "user_test_inventory_contract.py",
+                     "test_fulfills_when_stock_exactly_matches_request", tb)]
+        second = [(x.source_file, x.line_start, x.line_end, x.qualified_name,
+                   x.confidence)
+                  for x in d.link_to_codemap(
+                      cm, "user_test_inventory_contract.py",
+                      "test_fulfills_when_stock_exactly_matches_request", tb)]
+        assert first == second
+
+    def test_existing_traceback_link_is_never_downgraded(self):
+        cm = _mk_codemap(source_modules=[SourceModule(
+            path="math.py", language="Python",
+            functions=[SourceFunction(
+                name="div", qualified_name="div",
+                file_path="math.py", line_start=1, line_end=5)])])
+        tb = ("math.py:3: in div\n"
+              "    assert div(a, b) == 5\n"
+              "E   ZeroDivisionError: division by zero\n")
+        locs = d.link_to_codemap(cm, "test_math.py", "test_div", tb)
+        assert [(x.qualified_name, x.confidence)
+                for x in locs] == [("div", 0.9)]
+
 
 # ── Path security ───────────────────────────────────────────────────────
 

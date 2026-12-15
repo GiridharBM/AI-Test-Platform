@@ -43,10 +43,10 @@ function artifactStatus(artifact: unknown): string | null {
 type Tone = 'none' | 'warn' | 'error' | 'good'
 
 const TONE_CLASS: Record<Tone, string> = {
-  none: 'border-slate-800 bg-slate-900',
-  warn: 'border-amber-700/50 bg-amber-950/20',
-  error: 'border-red-800/50 bg-red-950/20',
-  good: 'border-emerald-800/40 bg-emerald-950/10',
+  none: 'border-line bg-surface',
+  warn: 'border-amber-200 bg-amber-50',
+  error: 'border-red-200 bg-red-50',
+  good: 'border-emerald-200 bg-emerald-50',
 }
 
 function executionTone(status: ExecutionStatus): Tone {
@@ -184,24 +184,24 @@ export function ArtifactsOverview({ project }: ArtifactsOverviewProps) {
             className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${TONE_CLASS[tone]}`}
           >
             <div className="min-w-0">
-              <span className="block font-medium">{label}</span>
+              <span className="block font-medium text-ink">{label}</span>
               {available && summary !== null && (
-                <span className="block truncate text-xs text-slate-400">
+                <span className="block truncate text-xs text-slate-600">
                   {summary}
                 </span>
               )}
             </div>
             <span className="flex flex-wrap items-center justify-end gap-2">
               {status !== null && (
-                <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-xs text-slate-400">
+                <span className="rounded bg-slate-200 px-2 py-0.5 font-mono text-xs text-slate-600">
                   {status}
                 </span>
               )}
               <span
                 className={`rounded px-2 py-0.5 text-xs ${
                   available
-                    ? 'bg-emerald-600/10 text-emerald-400'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-200 text-slate-600'
                 }`}
               >
                 {available ? 'Available' : 'Not available'}

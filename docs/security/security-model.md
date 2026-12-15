@@ -36,6 +36,7 @@ The AI Test Platform implements a layered security model. This document describe
 - **Read-only source mount** — source is copied and mounted `:ro` in the sandbox
 - **No host execution** — project code never runs on the host
 - **No source modification** — original source is never written to (except M11 repair with human approval)
+- **Fail-closed repair recovery** — an interrupted multi-file repair is reconciled from a durable transaction journal. Files whose content matches neither the recorded original nor the recorded replacement (third-party edits) abort recovery with the source unchanged, and a corrupt/incomplete journal is refused (409) and preserved — corrupt evidence never authorizes a write
 - **Path traversal prevention** — validated path resolution, protected-dir rejection
 
 ## Configuration Security

@@ -54,6 +54,30 @@ class StageRecord(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class RepairRoundRecord(BaseModel):
+    """One completed applied-repair round (persisted round history).
+
+    One round count is NOT one defect: `candidate_ids` are the applied
+    candidates (one per independent defect in single-candidate mode, several
+    when a validated batch was approved) and `candidate_attempts` are the
+    validation attempts spent. `remaining_failures` holds the actionable
+    failing-test identities after the round; `passed_tests`/`failed_tests`
+    are the raw final-validation counters (which also include tolerated
+    incomplete-scaffold failures never counted as passing).
+    """
+
+    round: int
+    candidate_ids: list[str] = Field(default_factory=list)
+    source_files: list[str] = Field(default_factory=list)
+    candidate_attempts: int = 0
+    remaining_failures: list[str] = Field(default_factory=list)
+    tolerated_failures: list[str] = Field(default_factory=list)
+    passed_tests: int = 0
+    failed_tests: int = 0
+    stopping_reason: str = ""
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class PipelineState(BaseModel):
     """Full persistent pipeline state for one project."""
 
@@ -66,6 +90,26 @@ class PipelineState(BaseModel):
     stage_history: list[StageRecord] = Field(default_factory=list)
     current_improvement_round: int = 0
     maximum_improvement_rounds: int = 3
+    # Iterative repair loop: a new round starts only after an applied repair
+    # whose sandbox final validation still reports failing tests. Bounded by
+    # maximum_repair_rounds; stopping_reason names the terminal outcome and
+    # all_tests_passed distinguishes workflow completion from test success.
+    current_repair_round: int = 0
+    # Fallback default only; the pipeline always sets this at creation from
+    # config.AUTO_REPAIR_MAX_ROUNDS (env ATP_AUTO_REPAIR_MAX_ROUNDS, default 20)
+    # clamped to the hard maximum.
+    maximum_repair_rounds: int = 20
+    repairs_applied: int = 0
+    stopping_reason: str = ""
+    all_tests_passed: bool = False
+    last_round_remaining_failures: list[str] = Field(default_factory=list)
+    # Per-round history: applied candidates, validation attempts, remaining
+    # actionable failures, tolerated failures, and raw passed/failed counters.
+    repair_round_history: list[RepairRoundRecord] = Field(default_factory=list)
+    # Failing tests tolerated at completion because they are positively
+    # classified as incomplete scaffolds or non-behavioral smoke calls.
+    # They are never counted as passing and never set all_tests_passed.
+    tolerated_test_failures: list[str] = Field(default_factory=list)
     user_decision_required: bool = False
     available_actions: list[str] = Field(default_factory=list)
     error: str = ""
