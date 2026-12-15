@@ -1,5 +1,7 @@
 # Faculty Demonstration Guide (read-only preparation)
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md).
+
 Prepared from the actual repository at `main` / `fd8faa2` without
 running, modifying, or installing anything. Project status: READY
 WITH DOCUMENTED LIMITATIONS (see `final-release-audit.md`).

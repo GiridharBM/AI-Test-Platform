@@ -1,5 +1,7 @@
 # Frontend Redesign Report
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 ## Initial design assessment
 
 A competent dark-slate dashboard (React 18, Vite 6, Tailwind v4, Router 6,

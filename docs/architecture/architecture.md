@@ -6,7 +6,7 @@ Status legend:
 - **Planned** — designed for, scheduled in upcoming milestones
 - **Future/Research** — under consideration, not designed yet
 
-## Current Foundation (Implemented — Milestone 16)
+## Current Foundation (Implemented — M1–M17)
 
 ```
 ┌──────────────────────────────────────────────┐
@@ -223,55 +223,40 @@ Milestone 6 (also implemented):
 - **Published images** — v0.1.0 images on GHCR (backend, frontend, testrunner)
 - See [M16-C CI/Release](../milestones/M16-C-ci-release.md) for full details
 
-## PLANNED — M17 / NVIDIA DGX B200
+## M17 — Local AI Inference (Implemented, Disabled by Default)
 
-The following are planned for M17 and do not exist in the codebase:
+The platform includes an optional, provider-independent local inference layer. With AI flags off (the default), the deterministic pipeline is unchanged.
 
-- **NVIDIA DGX B200 deployment** — production GPU infrastructure for larger experiments
-- **GPU access** — NVIDIA Container Toolkit / runtime validation on DGX hardware
-- **GPU-aware AI inference** — local/private model serving with GPU acceleration
-- **Resource allocation** — GPU memory management and scheduling
-- **Performance benchmarking** — GPU-accelerated test execution and evaluation
-- **Privacy considerations** — local inference, no external API calls
+- **M17-A — Provider interface:** `app/agents/llm.py` defines the provider protocol, registration, timeout handling, and output validation; no backend is registered unless explicitly configured.
+- **M17-B — Ollama sidecar runtime:** loopback-only local model serving; GPU/VRAM probing and verification tooling (`app/inference/gpu.py`, `backend/scripts/llm_verify.py`). Local RTX 5060 partial offload was verified; see [M17-B GPU verification](m17b-gpu-verification.md).
+- **M17-C1 — AI-assisted test generation:** validated suggestions rendered into separate `test_ai_*.py` files; raw model text is never written or executed.
+- **M17-C2 — AI-assisted diagnosis:** optional, validated findings layered on deterministic diagnosis.
+- **M17-C3 — AI-assisted repair candidates:** optional candidates stay inside the human approval workflow; deterministic repair remains available.
+- **M17-D / E1–E3 — Evaluation and hardening:** fixture harness, adversarial validation, diagnosis/repair evaluation, and release-readiness checks. See [AI Inference](ai-inference.md) and the evaluation documents under `docs/architecture/`.
 
-See [M17 DGX B200](../milestones/M17-dgx-b200.md) for planning details.
+The deterministic pipeline remains the default and authoritative path. AI findings and candidates carry provenance and fail safe to deterministic behavior.
 
-## Future/Research
+## PLANNED — NVIDIA DGX B200 / H200
 
-- LLM-powered test generation (beyond deterministic scaffolding)
-- AI-powered failure analysis (real model inference beyond the M7 deterministic core)
-- Repository-level code understanding via Tree-sitter and code-aware RAG
-- Vector storage with Qdrant for embeddings
-- Autonomous agents for test generation, failure analysis, regeneration
-- Dashboard with live agent activity
-- Java/JS/TS syntax metrics via Tree-sitter
-- Advanced mutation strategies beyond M10 bounded operator set
-- Cloud/distributed benchmarking
-- GitHub repository integration
-- Multi-language support beyond Python
+The following remain planned and are **not integrated**:
 
-## Not Implemented
+- NVIDIA DGX B200 / H200 deployment for larger GPU experiments.
+- H200 access confirmation and production GPU infrastructure.
+- Larger-scale GPU-aware evaluation and resource scheduling beyond the local workstation setup.
 
-No RAG, embeddings, vector database, AI-powered test generation, GPU inference, GitHub API integration, authentication, complex frontend UI, PostgreSQL, or Redis/Celery. M7 adds deterministic failure-diagnosis with a thin, off-by-default local/private AI boundary (`llm.analyze`); it does **not** implement LLM inference, model serving, or external/cloud AI calls. M8 deterministic improvement only regenerates *generated tests'* scaffold bodies — it never modifies original source code (source repair is M11, human-gated). M9 re-test verification re-executes improved tests in the M6 Docker sandbox. M10 adds bounded, sandboxed evaluation components. M11 adds source-code repair with human approval. M15 adds persistence, recovery, and observability. M16 adds configuration, containerization, CI, and release machinery. GPU inference, DGX B200 support, and LLM model serving are planned for M17.
-
-- **Test generation** — LLM-powered unit, integration, API, edge-case, security-oriented test creation (future; M8 adds only the deterministic — non-LLM — generated-test regeneration path)
-- **AI-powered failure analysis** — the optional local/private AI diagnosis layer (interface exists in M7; real model inference planned)
-- **Repository-level code understanding** — Tree-sitter based parsing, code-aware RAG
-- **Vector storage** — Qdrant for embeddings
-- **LLM inference** — open-source coding LLMs served locally (NVIDIA RTX 5060) with GPU acceleration via PyTorch / Hugging Face Transformers; private NVIDIA DGX B200 for larger experiments
-- **Autonomous agents** — test generation, failure analysis, regeneration
-- **Dashboard** — Next.js + React + TypeScript + Tailwind CSS frontend with live agent activity
-- **Java/JS/TS syntax metrics** — Tree-sitter integration for functions/classes beyond Python
+The local RTX 5060 inference path is implemented and previously verified (partial offload). See [M17 DGX B200](../milestones/M17-dgx-b200.md) and [GPU Architecture](gpu-architecture.md).
 
 ## Future/Research
 
-- Advanced mutation strategies beyond the M10 bounded fixed operator set
-- Sandboxed bug detection and automated code repair (Improve milestone)
-- Human-in-the-loop approval workflow before modifying original projects
-- Cloud / distributed benchmarking and broader hardware profiling beyond the bounded M10 CPU workload probe
-- GitHub repository integration
-- Multi-language support beyond Python (Java, JavaScript/TypeScript)
+- Tree-sitter and code-aware RAG.
+- Qdrant vector storage for embeddings.
+- Next.js live-agent activity dashboard.
+- GitHub repository integration.
+- Java, JavaScript, and TypeScript support.
+- Advanced mutation strategies beyond the M10 bounded operator set.
+- Cloud/distributed benchmarking.
+- Authentication/authorization, TLS, and multi-tenant deployment hardening.
 
 ## Not Implemented
 
-No RAG, embeddings, vector database, AI-powered test generation, GPU inference, code repair, GitHub API integration, authentication, complex frontend UI, PostgreSQL, or Redis/Celery. Milestones 7, 8, and 9 add deterministic failure-diagnosis, deterministic generated-test-improvement, and deterministic re-test-verification cores plus a thin, off-by-default local/private AI boundary (`llm.analyze`); they do **not** implement LLM inference, model serving, or any external/cloud AI calls. Test scaffolding generation is deterministic and template-based; LLM-powered test body generation is not yet introduced. M8 deterministic improvement only regenerates the *generated tests'* scaffold bodies — it never modifies or repairs original source code (sandboxed code repair remains a human-gated future milestone). M9 re-test verification re-executes improved tests in the M6 Docker sandbox and compares against the M6/M7 baseline; it does **not** implement coverage analysis, mutation testing, CPU/GPU benchmarking, or any autonomous repair loop. M10 adds these as bounded, sandboxed evaluation components: dynamic Python execution coverage, bounded mutation testing, and bounded CPU/GPU benchmarking of the sandboxed test workload. M10 does **not** implement source repair, an M8/M9 loop, LLM inference, RAG, autonomous agents, or Java/JavaScript/TypeScript evaluation. Test execution is Docker-based sandboxed; native Python execution without Docker is not supported. These are introduced incrementally after each milestone is verified.
+No RAG, embeddings, vector database, Tree-sitter, Next.js live-agent dashboard, GitHub API integration, authentication/TLS, PostgreSQL, Redis/Celery, Java/JavaScript/TypeScript evaluation, PyTorch/Hugging Face model serving, or DGX B200/H200 integration. Local AI inference via the Ollama sidecar is implemented but optional and off by default; deterministic stages remain the default. Source repair is implemented (M11) and requires explicit human approval. Test execution and evaluation require the Docker sandbox; native Python execution without Docker is not supported.

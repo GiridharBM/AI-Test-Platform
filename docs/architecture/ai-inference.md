@@ -1,22 +1,17 @@
 # AI Inference Architecture
 
-Status: **PLANNED — NOT IMPLEMENTED**
+Status: **IMPLEMENTED (M17-A/B/C/D/E1) — optional and disabled by default**
 
-## Overview
+This document describes the local, provider-independent AI inference layer for
+the AI Test Platform. The deterministic pipeline is the default; with AI flags
+off, behavior is unchanged. Local inference runs through a loopback-only Ollama
+sidecar and is validated before use. No external or cloud AI calls are made.
 
-This document describes the planned AI inference layer for the AI Test Platform.
+H200/DGX B200 integration is not implemented; see
+[GPU Architecture](gpu-architecture.md) and
+[M17 DGX B200](../milestones/M17-dgx-b200.md).
 
-## Current State (No AI Inference)
-
-The platform currently uses deterministic algorithms for all pipeline stages:
-
-- **M7 (Diagnose):** Rule-based failure classification and source mapping
-- **M8 (Improve):** Template-based test scaffold regeneration
-- **M10 (Evaluate):** AST-based mutation testing
-
-No LLM inference, no model serving, no GPU acceleration.
-
-## Planned AI Inference Layer
+## AI Inference Layer
 
 ### Architecture
 

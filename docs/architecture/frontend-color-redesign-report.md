@@ -1,5 +1,7 @@
 # Frontend Colour Redesign Report
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 ## Chosen direction and rationale
 
 **Bench paper**: a warm-paper light theme for the established run-ledger

@@ -1,5 +1,7 @@
 # Final Release Audit (read-only)
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 Date (UTC): 2026-10-14. Mode: **read-only** — no commands other than
 inspection were run, no tests were re-executed, nothing was modified
 except creating this file as instructed. All results below are

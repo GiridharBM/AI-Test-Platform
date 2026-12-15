@@ -7,9 +7,9 @@ cd backend
 pytest
 ```
 
-**Verified baseline:** 752 collected / 749 passed / 3 skipped / 0 failed
+**Verified baseline (2026-12-15, Docker ready):** **1760 passed / 0 failed / 0 skipped** (57 warnings).
 
-The 3 skipped tests are platform-specific (Windows-only skips on Linux CI).
+The Docker-live tests run when Docker is available and self-skip when it is unavailable.
 
 Run a specific test:
 
@@ -30,8 +30,7 @@ Run in watch mode:
 npx vitest
 ```
 
-Frontend baseline: 28 files / 293 tests passing, plus `npm run typecheck`
-and `npm run build` clean.
+Frontend baseline: **28 files / 312 tests passing**, plus `npm run typecheck` and `npm run build` clean.
 
 ## Typecheck
 
@@ -85,11 +84,6 @@ Backend tests are organized by feature:
 | `test_repair.py` | Source-code repair |
 | `test_readiness.py` | Health/readiness endpoints |
 | `test_config_env.py` | Environment variable configuration |
-| `test_ai_testgen.py` / `test_ai_testbodies.py` | AI-assisted test generation and body validation |
-| `test_ai_diagnose.py` | AI-assisted diagnosis gating and validation |
-| `test_ai_repair.py` | AI repair candidates in the M11 workflow |
-| `test_llm_provider.py` / `test_ollama_backend.py` | Provider interface, sidecar client, GPU detection |
-| `test_e2_adversarial.py` | Adversarial validator and mocked-provider tests |
 | `test_ai_testgen.py` / `test_ai_testbodies.py` | AI-assisted test generation and body validation |
 | `test_ai_diagnose.py` | AI-assisted diagnosis gating and validation |
 | `test_ai_repair.py` | AI repair candidates in the M11 workflow |

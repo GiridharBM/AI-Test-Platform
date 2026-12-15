@@ -1,5 +1,7 @@
 # AI Test Platform v0.1.0 — Final Evidence Extraction Report
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 **Prepared for:** Technical Writer Handoff
 **Repository:** `D:\Projects\AI Test Platform`
 **Remote:** `https://github.com/GiridharBM/AI-Test-Platform`

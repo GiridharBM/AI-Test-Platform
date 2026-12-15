@@ -1,5 +1,7 @@
 # E4 Release-Readiness Verification
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 ## 1. Executive summary
 
 The application was audited end to end on the local machine (no H200, no

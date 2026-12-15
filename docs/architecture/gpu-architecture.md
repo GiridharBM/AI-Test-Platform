@@ -1,25 +1,18 @@
 # GPU Architecture
 
-Status: **PLANNED — NOT IMPLEMENTED**
+Status: **PARTIAL — local RTX 5060 inference implemented/verified; DGX B200/H200 integration planned, not implemented**
 
-## Overview
+## Current State
 
-This document describes the planned GPU architecture for the AI Test Platform.
+The deterministic pipeline itself is CPU-based. Optional local AI inference runs
+through a loopback-only Ollama sidecar; a previous verification recorded partial
+GPU offload on a local RTX 5060 laptop GPU (see
+[M17-B GPU verification](m17b-gpu-verification.md)). GPU probing/verification
+helpers exist under `app/inference/gpu.py` and `backend/scripts/llm_verify.py`.
 
-## Current State (CPU-Only)
+NVIDIA DGX B200 / H200 hardware is not integrated. H200 access is not confirmed.
 
-```
-┌─────────────────────────────────────────┐
-│ Backend (FastAPI)                       │
-│  - Deterministic pipeline (M1–M11)     │
-│  - No AI inference                      │
-│  - CPU-only execution                   │
-└─────────────────────────────────────────┘
-```
-
-All current pipeline stages (M1–M16) are deterministic and CPU-only. No GPU acceleration is used.
-
-## Planned GPU Architecture
+## Planned DGX B200 / H200 Architecture
 
 ```
 ┌─────────────────────────────────────────┐
@@ -72,4 +65,4 @@ All current pipeline stages (M1–M16) are deterministic and CPU-only. No GPU ac
 
 **PLANNED — NOT IMPLEMENTED**
 
-No GPU code exists in the codebase. This document describes the intended architecture for M17.
+This section describes the intended DGX B200 / H200 architecture, which is not implemented.

@@ -1,11 +1,21 @@
 # AI Test Platform
 
-A privacy-preserving, GPU-accelcelerated autonomous GenAI platform for automated software testing.
+A privacy-preserving automated software testing platform: deterministic pipeline
+stages by default, optional local AI assistance, Docker-sandboxed execution, and
+human approval before any source repair is applied.
 
 ## Current Status
 
-> **Milestone 16 — CLOSED — VERIFIED**
-> Release: **v0.1.0** (published to GHCR)
+> **Platform implementation: COMPLETE for the current scope (M1–M17)**
+> Verification snapshot: **2026-12-15** — backend 1760 passed, frontend 312 passed,
+> Docker images built, Compose stack healthy, real browser/Docker repair smoke
+> tests completed.
+>
+> Release: **v0.1.0** published to GHCR; `main` includes post-v0.1.0 M17 and UI
+> updates not yet tagged as a new release.
+>
+> See [Project Status](docs/PROJECT_STATUS.md) for the full verification snapshot,
+> stop/restart instructions, known limitations, and research/publication status.
 
 The platform can ingest and profile projects, produce a structured code map, generate prioritised test plans, produce deterministic test scaffolds, and execute them in an isolated Docker sandbox. It diagnoses test failures deterministically, improves generated tests deterministically, verifies improvements via deterministic re-testing, and evaluates the testing pipeline: dynamic Python execution coverage, bounded mutation testing, and bounded CPU/GPU benchmarking, all run inside the Docker sandbox. The pipeline supports source-code repair with human approval, persistence and recovery, observability, and project discovery. All stages are deterministic by default and private. Optional local AI assistance (test generation, diagnosis, repair suggestions via a loopback Ollama sidecar) is disabled by default and fails safe to deterministic behavior. No source code is modified without approval. No external/cloud calls.
 
@@ -43,18 +53,35 @@ Analyze → Plan → Generate → Execute → Diagnose → Improve → Re-test �
 7. **Re-test** — verify M8 improvements fixed diagnosed failures
 8. **Evaluate** — coverage analysis, mutation testing, and CPU/GPU benchmarking
 
-## Planned Technology Areas
+## Technology Status
 
-These are planned, not yet implemented:
+**Implemented:**
 
-- **Frontend:** React, Vite, TypeScript, Tailwind CSS (current stack; planned Next.js dashboard for live agent activity)
-- **Backend:** FastAPI, Python
-- **AI/ML:** PyTorch, Hugging Face Transformers, open-source coding LLMs
-- **Code intelligence:** Tree-sitter, code-aware RAG
-- **Vector store:** Qdrant
-- **Execution:** Docker sandboxed test execution
-- **Acceleration:** NVIDIA GPU inference — local RTX 5060 verified (partial offload); NVIDIA DGX B200 for larger experiments — **PLANNED** (see [M17 — DGX B200](docs/milestones/M17-dgx-b200.md); local AI inference status in [AI Inference](docs/architecture/ai-inference.md))
-- **Language coverage:** Python, Java, JavaScript/TypeScript testing
+- **Frontend:** React, Vite, TypeScript, Tailwind CSS dashboard with project
+  registry, upload, search, workspace artifacts, pipeline gates, and results.
+- **Backend:** FastAPI, Python, Pydantic models, sequential pipeline state
+  machine, persistence/recovery, and `/health` + `/ready` readiness gates.
+- **Execution:** Docker-sandboxed test execution and bounded evaluation
+  (coverage, mutation, benchmark) via the shared `testrunner` image.
+- **AI/ML:** optional provider-independent local inference via a loopback Ollama
+  sidecar; AI-assisted test generation, diagnosis, and repair candidates are
+  validated, additive, disabled by default, and fail safe to deterministic
+  behavior. No external/cloud AI calls.
+- **Acceleration:** local RTX 5060 partial GPU offload previously verified for
+  the Ollama sidecar; see [M17-B GPU verification](docs/architecture/m17b-gpu-verification.md).
+- **Languages:** Python.
+
+**Planned / not implemented:**
+
+- Next.js dashboard for live agent activity.
+- Tree-sitter, code-aware RAG, and Qdrant vector storage.
+- NVIDIA DGX B200 / H200 integration for larger GPU experiments (see
+  [M17 — DGX B200](docs/milestones/M17-dgx-b200.md)).
+- PyTorch / Hugging Face Transformers model serving (current local inference is
+  via Ollama).
+- Java, JavaScript, and TypeScript test generation/evaluation.
+- Authentication/TLS, GitHub API integration, and distributed cloud
+  benchmarking.
 
 ## Development Principle
 
@@ -191,17 +218,32 @@ Notes:
 See [docs/release/release.md](docs/release/release.md) for the release process.
 See [docs/release/CHANGELOG.md](docs/release/CHANGELOG.md) for the changelog.
 
+## Research and Publication
+
+Publication preparation is complete in the local, untracked `research-runs/`
+workspace: manuscript, venue analysis, EASE 2027 package, JSS draft, IEEE TSE
+assessment, and ICST next-cycle plan. **Nothing has been submitted.** The
+research artifacts stay out of the public repository because they contain the
+quarantined `FX-GUARD` fixture pack and double-anonymous publication drafts.
+
+See [Project Status](docs/PROJECT_STATUS.md) and
+[Publication Handling](docs/research/publication-handling.md).
+
 ## Documentation
 
 | Document | Description |
 |---|---|
+| [Project Status](docs/PROJECT_STATUS.md) | Current verification snapshot, stop/restart, limitations, research status |
 | [Architecture](docs/architecture/architecture.md) | System architecture, all milestones |
+| [AI Inference](docs/architecture/ai-inference.md) | Local AI inference (implemented, disabled by default) |
+| [GPU Architecture](docs/architecture/gpu-architecture.md) | Local GPU status and DGX/H200 plan |
 | [Deployment](docs/deployment/deployment.md) | Docker Compose deployment guide |
 | [Release](docs/release/release.md) | Release process and GHCR publishing |
 | [CHANGELOG](docs/release/CHANGELOG.md) | Release history |
 | [Security Model](docs/security/security-model.md) | Security boundaries and trust model |
 | [Setup](docs/development/setup.md) | Development environment setup |
 | [Testing](docs/development/testing.md) | Test suite guide |
+| [Publication Handling](docs/research/publication-handling.md) | Why publication artifacts remain local |
 | [Contributing](docs/development/CONTRIBUTING.md) | Contribution guidelines |
 
 ## Milestone Documentation

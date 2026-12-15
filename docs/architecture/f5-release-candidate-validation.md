@@ -1,5 +1,7 @@
 # F5 Release-Candidate Validation and End-to-End Reliability
 
+> **Historical snapshot.** Current platform status and verification counts: [Project Status](../PROJECT_STATUS.md) and [Final Readiness Status](../research/final-readiness-status.md).
+
 Status: **verified; verdict READY WITH DOCUMENTED LIMITATIONS
 (consistent with E4, on strictly more evidence). No production
 certification claimed.**
