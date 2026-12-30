@@ -6,13 +6,31 @@ human approval before any source repair is applied.
 
 ## Demo
 
-[![AI Test Platform finding two bugs in a sample shop project and repairing them after approval](docs/media/demo.gif)](https://portfolio-nine-sepia-69.vercel.app/work/ai-test-platform)
+https://github.com/user-attachments/assets/5ca441c4-e6d9-4fc3-93ab-fcbd759669d8
 
 The platform runs 33 tests on a small shop project, finds two pricing bugs, shows a fix for each, and changes the code only after a person approves. Passing tests go from 13 to 19.
 
 *The bugs were planted in a sample project. The 14 tests still failing are unfinished templates, which the platform does not count as passes. Waiting is cut.*
 
-[Watch the full-quality video and read the case study](https://portfolio-nine-sepia-69.vercel.app/work/ai-test-platform)
+[Read the case study](https://portfolio-nine-sepia-69.vercel.app/work/ai-test-platform)
+
+## How to use it
+
+You need Docker running. On Windows, create the `.env` file described in [Container Deployment](#container-deployment-docker-compose) first.
+
+1. Build and start the app:
+
+   ```bash
+   docker compose --profile testrunner build
+   docker compose up -d
+   ```
+
+2. Open `http://localhost:5173`, choose a Python project folder and click **Upload**.
+3. Open the project. The platform reads the code, writes tests, runs them in Docker and explains each failure.
+4. When it asks for a decision, click **Run re-test**.
+5. If it finds a fix, open the **Source repair** tab to compare the code before and after.
+6. Click **Approve and apply repair** to change the code, or **Reject repair** to leave it alone. Nothing is changed without your approval.
+7. Check **Results** for the final test run.
 
 ## Current Status
 
