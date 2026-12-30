@@ -4,6 +4,16 @@ A privacy-preserving automated software testing platform: deterministic pipeline
 stages by default, optional local AI assistance, Docker-sandboxed execution, and
 human approval before any source repair is applied.
 
+## Demo
+
+[![AI Test Platform finding two bugs in a sample shop project and repairing them after approval](docs/media/demo.gif)](https://portfolio-nine-sepia-69.vercel.app/work/ai-test-platform)
+
+The platform runs 33 tests on a small shop project, finds two pricing bugs, shows a fix for each, and changes the code only after a person approves. Passing tests go from 13 to 19.
+
+*The bugs were planted in a sample project. The 14 tests still failing are unfinished templates, which the platform does not count as passes. Waiting is cut.*
+
+[Watch the full-quality video and read the case study](https://portfolio-nine-sepia-69.vercel.app/work/ai-test-platform)
+
 ## Current Status
 
 > **Platform implementation: COMPLETE for the current scope (M1–M17)**
