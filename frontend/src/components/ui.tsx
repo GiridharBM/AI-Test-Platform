@@ -38,16 +38,12 @@ export function SectionTitle({
   hint?: string
 }) {
   return (
-    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line/80 pb-3">
-      <span
-        aria-hidden="true"
-        className="mb-0.5 inline-block h-4 w-1 rounded-full bg-gradient-to-b from-teal-600 to-sky-500"
-      />
-      <h2 className="text-lg font-semibold tracking-tight text-ink">
+    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 pb-1">
+      <h2 className="text-2xl font-bold tracking-tight text-ink">
         {children}
       </h2>
       {hint !== undefined && (
-        <p className="text-xs text-slate-500">{hint}</p>
+        <p className="text-xs text-slate-600">{hint}</p>
       )}
     </div>
   )
@@ -64,7 +60,7 @@ export function EmptyState({
     <div className="surface-card border-dashed p-8 text-center">
       <p className="text-sm font-medium text-slate-700">{title}</p>
       {children !== undefined && (
-        <div className="mt-2 text-sm text-slate-500">{children}</div>
+        <div className="mt-2 text-sm text-slate-600">{children}</div>
       )}
     </div>
   )

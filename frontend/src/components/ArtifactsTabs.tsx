@@ -33,7 +33,7 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
   return (
     <div>
       <p className="text-xs font-medium text-slate-600">{label}</p>
-      <pre className="mt-1 max-w-full overflow-x-auto whitespace-pre rounded-md border border-slate-700 bg-slate-950 p-3 text-xs text-slate-300">
+      <pre className="mt-1 max-w-full overflow-x-auto whitespace-pre rounded-md border border-slate-700 bg-[#1a1c22] p-3 text-xs text-slate-300">
         {code}
       </pre>
     </div>
@@ -228,7 +228,7 @@ function ExecutionOutputBlock({ label, text }: { label: string; text: string }) 
   return (
     <details className="text-xs">
       <summary className="cursor-pointer text-red-800">{label}</summary>
-      <pre className="mt-1 max-h-72 overflow-auto whitespace-pre-wrap rounded-md bg-surface p-2 font-mono text-[11px] text-slate-700">
+      <pre className="mt-1 max-h-72 overflow-auto whitespace-pre-wrap rounded-md bg-surface p-2 font-mono text-xs text-slate-700">
         {clipped}
         {truncated ? '\n… [truncated]' : ''}
       </pre>

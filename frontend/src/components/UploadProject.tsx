@@ -69,7 +69,7 @@ export function UploadProject({ onUploaded }: UploadProjectProps) {
 
   return (
     <form
-      className="rounded-2xl border border-dashed border-linestrong bg-gradient-to-br from-paper/80 to-field p-4 shadow-inner sm:p-5"
+      className="rounded-2xl border border-dashed border-linestrong bg-paper/60 p-4 sm:p-5"
       aria-busy={uploading}
       onSubmit={(event) => {
         event.preventDefault()
@@ -79,7 +79,7 @@ export function UploadProject({ onUploaded }: UploadProjectProps) {
       <div className="flex items-start gap-3">
         <span
           aria-hidden="true"
-          className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-teal-600 to-sky-600 text-white shadow-sm"
+          className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-lab text-onlab shadow-sm"
         >
           <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5">
             <path
@@ -120,7 +120,7 @@ export function UploadProject({ onUploaded }: UploadProjectProps) {
           type="submit"
           disabled={uploading || files.length === 0}
           aria-busy={uploading}
-          className="btn-primary px-4 py-2 text-xs"
+          className="btn-primary"
         >
           {uploading ? 'Uploading…' : 'Upload'}
         </button>

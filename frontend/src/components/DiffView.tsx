@@ -28,7 +28,7 @@ function CodePane({
   const lines = code.split('\n')
   const dark = tone === 'before'
   return (
-    <div className={dark ? 'bg-slate-950' : 'bg-emerald-50'}>
+    <div className={dark ? 'bg-[#1a1c22]' : 'bg-emerald-50'}>
       <p
         className={`px-3 pt-2 text-xs font-medium ${
           dark ? 'text-red-300' : 'text-emerald-800'
@@ -38,7 +38,7 @@ function CodePane({
       </p>
       <pre
         className={`overflow-x-auto p-3 pt-1 font-mono text-xs leading-relaxed ${
-          dark ? 'text-slate-200' : 'text-emerald-950'
+          dark ? 'text-[#e5e7eb]' : 'text-emerald-950'
         }`}
       >
         {lines.map((line, index) => (

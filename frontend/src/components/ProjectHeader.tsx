@@ -28,39 +28,34 @@ export function ProjectHeader({
   return (
     <header
       aria-busy={loading}
-      className="surface-card relative overflow-hidden p-5 sm:p-6"
+      className="pb-8 pt-4"
     >
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -right-20 -top-24 h-64 w-64 rounded-full bg-gradient-to-br from-teal-500/12 to-sky-500/10 blur-2xl"
-      />
       <div className="relative flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <p className="eyebrow">Project</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-ink">
+        <div className="min-w-0 max-w-full">
+          <h1 className="text-lg font-semibold">
             Project Workspace
           </h1>
           {displayName !== undefined ? (
-            <p className="mt-1 truncate text-lg font-medium text-ink">
+            <p className="lab-headline mt-2 break-words">
               <span>{displayName}</span>
               {showingRegistryHint && (
-                <span className="text-sm font-normal text-slate-600">
+                <span className="block text-base font-normal tracking-normal">
                   {' '}
                   (from local registry — loading authoritative details…)
                 </span>
               )}
             </p>
           ) : loading ? (
-            <p className="mt-1 text-sm text-slate-600">Loading project details…</p>
+            <p className="mt-1 text-sm">Loading project details…</p>
           ) : null}
-          <p className="mt-1.5 font-mono text-xs text-slate-500">
+          <p className="mt-3 text-sm">
             Project ID: {projectId}
           </p>
         </div>
 
         <Link
           to="/"
-          className="btn-secondary px-3 py-1.5 text-xs"
+          className="btn-secondary"
         >
           ← Back to dashboard
         </Link>

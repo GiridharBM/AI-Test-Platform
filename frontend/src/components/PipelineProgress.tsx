@@ -125,7 +125,7 @@ export function PipelineProgress({
                 <span
                   className={`inline-block h-2.5 w-2.5 rounded-full ${STEP_MARKER_CLASS[state]}`}
                 />
-                <span className="font-mono text-[10px] text-slate-600">
+                <span className="font-mono text-xs text-slate-600">
                   {String(index + 1).padStart(2, '0')}
                 </span>
               </span>
@@ -133,7 +133,7 @@ export function PipelineProgress({
                 {label}
               </span>
               <span
-                className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${STEP_STATE_CLASS[state]}`}
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium ${STEP_STATE_CLASS[state]}`}
               >
                 {word}
               </span>
@@ -148,7 +148,7 @@ export function PipelineProgress({
           Gate: {currentStageLabel(currentStage)}
         </p>
       )}
-      <p className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+      <p className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-600">
         <span className="chip border-dashed">
           M10 · Evaluation
         </span>

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 
 import type { ProjectMeta } from '../api/types'
+import { CrashTrack } from '../components/CrashTrack'
 import { UploadProject } from '../components/UploadProject'
 import { useBackendProjects } from '../hooks/useBackendProjects'
 import { useProjectRegistry } from '../hooks/useProjectRegistry'
@@ -112,45 +113,26 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-8">
-      <header className="surface-card relative overflow-hidden p-6 sm:p-8">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -right-24 -top-28 h-72 w-72 rounded-full bg-gradient-to-br from-teal-500/15 to-sky-500/10 blur-2xl"
-        />
-        <div className="relative max-w-3xl space-y-4">
-          <p className="eyebrow">Private test lab</p>
-          <h1 className="text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
-            Dashboard
-          </h1>
-          <p className="max-w-2xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            The AI Test Platform runs a privacy-preserving, automated testing
-            pipeline for your software projects — profiling, test generation,
-            execution, diagnosis, repair, and evaluation — without storing your
-            code on the backend.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <span className="chip">
-              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              Local-only execution
-            </span>
-            <span className="chip">Deterministic by default</span>
-            <span className="chip">Human approval gate</span>
-            {mergedProjects.length > 0 && (
-              <span className="chip border-teal-200 bg-teal-50 text-teal-800">
-                {mergedProjects.length} projects tracked
-              </span>
-            )}
+      <header className="lab">
+        <div className="grid items-end gap-6 pt-6 lg:grid-cols-[1fr_1fr]">
+          <div className="space-y-4 pb-8 lg:pb-12">
+            <h1 className="text-lg font-semibold">Dashboard</h1>
+            <p className="lab-headline">Crash it here first.</p>
+            <p className="max-w-[46ch] text-lg">
+              Give it a Python project. It writes tests, runs them in a sandbox, finds what breaks
+              and suggests a fix. Nothing changes until you approve.
+            </p>
           </div>
+          <CrashTrack />
         </div>
       </header>
 
       <section aria-labelledby="upload-heading" className="surface-card p-5 sm:p-6">
         <div className="grid gap-6 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.4fr)] lg:items-start">
           <div className="space-y-2">
-            <p className="eyebrow">Start here</p>
             <h2
               id="upload-heading"
-              className="text-xl font-semibold tracking-tight text-ink"
+              className="text-2xl font-bold tracking-tight text-ink"
             >
               Upload a Project
             </h2>
@@ -158,14 +140,6 @@ export function DashboardPage() {
               Start a new project. Choose a local project folder to begin the
               automated test pipeline.
             </p>
-            <div className="flex flex-wrap gap-2 pt-2" aria-hidden="true">
-              <span className="chip">Ingest</span>
-              <span className="chip">Plan</span>
-              <span className="chip">Generate</span>
-              <span className="chip">Run</span>
-              <span className="chip">Diagnose</span>
-              <span className="chip">Approve</span>
-            </div>
           </div>
           <UploadProject onUploaded={handleUploaded} />
         </div>
@@ -174,10 +148,9 @@ export function DashboardPage() {
       <section aria-labelledby="projects-heading" className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
-            <p className="eyebrow">Workspace</p>
             <h2
               id="projects-heading"
-              className="text-xl font-semibold tracking-tight text-ink"
+              className="text-2xl font-bold tracking-tight text-ink"
             >
               Your Projects
             </h2>
@@ -187,7 +160,7 @@ export function DashboardPage() {
             </p>
           </div>
           {mergedProjects.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
               <span>{profiledCount} profiled</span>
               <span aria-hidden="true">·</span>
               <span>{uploadCount} uploaded</span>
@@ -217,7 +190,7 @@ export function DashboardPage() {
           <div className="relative max-w-md">
             <label
               htmlFor="project-search"
-              className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-500"
+              className="mb-1.5 block text-xs font-medium text-slate-600"
             >
               Search projects
             </label>
@@ -226,7 +199,7 @@ export function DashboardPage() {
                 aria-hidden="true"
                 viewBox="0 0 20 20"
                 fill="none"
-                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
               >
                 <circle cx="9" cy="9" r="5.5" stroke="currentColor" strokeWidth="1.6" />
                 <path d="m13.2 13.2 3.3 3.3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -244,10 +217,10 @@ export function DashboardPage() {
         )}
 
         {mergedProjects.length === 0 ? (
-          <div className="surface-card flex flex-col items-center gap-3 border-dashed p-10 text-center">
+          <div className="surface-card flex flex-col items-start gap-3 p-8">
             <span
               aria-hidden="true"
-              className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-to-br from-teal-50 to-sky-50 text-teal-700"
+              className="grid h-12 w-12 place-items-center rounded-2xl bg-lab text-onlab"
             >
               <svg viewBox="0 0 24 24" fill="none" className="h-6 w-6">
                 <path
@@ -261,7 +234,7 @@ export function DashboardPage() {
               No projects registered yet. Projects added from this browser will
               appear here.
             </p>
-            <p className="max-w-md text-sm text-slate-500">
+            <p className="max-w-md text-sm text-slate-600">
               Upload a project folder above to start the automated test
               pipeline. A saved reference only points to a project in this
               browser.
@@ -283,10 +256,10 @@ export function DashboardPage() {
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-base font-semibold tracking-tight text-ink">
+                      <p className="truncate text-lg font-bold tracking-tight text-ink">
                         {project.name}
                       </p>
-                      <p className="mt-0.5 truncate font-mono text-[11px] text-slate-600">
+                      <p className="mt-0.5 truncate font-mono text-xs text-slate-600">
                         {project.id}
                       </p>
                     </div>
@@ -305,7 +278,7 @@ export function DashboardPage() {
                       {rows.map((row) => (
                         <div
                           key={row.label}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-line/70 bg-paper/60 px-2 py-1 text-[11px]"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-line/70 bg-paper/60 px-2 py-1 text-xs"
                         >
                           <dt className="text-slate-600">{row.label}</dt>
                           <dd className="font-medium text-slate-700">{row.value}</dd>
@@ -317,7 +290,7 @@ export function DashboardPage() {
                   <div className="mt-4 flex items-center justify-between gap-2 border-t border-line/70 pt-3">
                     <Link
                       to={`/projects/${encodeURIComponent(project.id)}`}
-                      className="btn-primary px-3 py-1.5 text-xs"
+                      className="btn-primary"
                     >
                       Open Project
                     </Link>
@@ -326,7 +299,7 @@ export function DashboardPage() {
                       onClick={() => remove(project.id)}
                       aria-label={`Remove ${project.name} from this browser's saved list`}
                       title="Removes this saved reference. The backend project is not affected."
-                      className="btn-ghost px-2 py-1 text-xs text-slate-500 hover:text-red-700"
+                      className="btn-ghost text-sm text-slate-600 hover:text-red-700"
                     >
                       Remove
                     </button>
@@ -340,7 +313,7 @@ export function DashboardPage() {
                 <button
                   type="button"
                   onClick={() => setVisibleLimit((limit) => limit + 12)}
-                  className="btn-secondary px-4 py-2 text-xs"
+                  className="btn-secondary"
                 >
                   Show more projects ({visibleProjects.length - shownProjects.length} remaining)
                 </button>
@@ -365,7 +338,7 @@ export function DashboardPage() {
           <div className="w-full max-w-md rounded-2xl border border-linestrong bg-surface p-5 shadow-lift">
             <h3
               id="clear-list-dialog-title"
-              className="text-base font-semibold tracking-tight text-ink"
+              className="text-lg font-bold tracking-tight text-ink"
             >
               Clear the saved list?
             </h3>
@@ -379,7 +352,7 @@ export function DashboardPage() {
                 ref={cancelClearRef}
                 type="button"
                 onClick={closeClearDialog}
-                className="btn-secondary px-3 py-1.5 text-xs"
+                className="btn-secondary"
               >
                 Cancel
               </button>

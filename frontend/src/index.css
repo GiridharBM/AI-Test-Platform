@@ -1,52 +1,100 @@
 @import 'tailwindcss';
 
+@font-face {
+  font-family: 'Mona Sans';
+  src: url('./fonts/mona-sans-latin.woff2') format('woff2');
+  font-weight: 200 900;
+  font-stretch: 75% 125%;
+  font-display: swap;
+}
+
 /*
- * Modern lab-console palette. Warm paper canvas, ink text, hairline rules,
- * one teal interactive accent and a cool sky secondary. Code readouts stay
- * monospace; semantic hues stay stable (green/red/amber/blue families).
+ * A crash-test lab: concrete floor, safety orange, quartered test markers.
+ * Orange is the brand and the main action. Status keeps its own hues
+ * (green passed, red failed, amber waiting, blue running) and always has words.
  */
 @theme {
-  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
-    'Helvetica Neue', Arial, sans-serif;
-  --font-mono: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo,
-    Consolas, 'Liberation Mono', monospace;
+  --font-sans: 'Mona Sans', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+  --text-xs: 0.875rem;
+  --text-xs--line-height: 1.45;
+  --text-sm: 1rem;
+  --text-sm--line-height: 1.5;
 
-  --color-paper: #f5f3ed;
-  --color-surface: #fffdf8;
+  --color-paper: #e6e8eb;
+  --color-surface: #fbfbfc;
   --color-field: #ffffff;
-  --color-line: #e6e0d2;
-  --color-linestrong: #d5cbb4;
-  --color-ink: #0f1b29;
-  --color-accent: #0f766e;
-  --color-accent-deep: #0b4f49;
-  --color-sky: #0284c7;
+  --color-line: #cfd3d9;
+  --color-linestrong: #8a919c;
+  --color-ink: #1a1c22;
+  --color-accent: #b23c00;
+  --color-accent-deep: #8a2f00;
+  --color-sky: #0369a1;
+  --color-lab: #ff7a1f;
+  --color-onlab: #1a1c22;
+  --color-action: #1a1c22;
+  --color-onaction: #ffffff;
 
-  --shadow-card: 0 1px 2px rgb(15 27 41 / 0.04),
-    0 18px 40px -24px rgb(15 27 41 / 0.22);
-  --shadow-lift: 0 2px 4px rgb(15 27 41 / 0.05),
-    0 26px 50px -22px rgb(15 27 41 / 0.28);
+  --shadow-card: 0 1.25rem 2.5rem -1.75rem rgb(26 28 34 / 0.35);
+  --shadow-lift: 0 1.5rem 3rem -1.5rem rgb(26 28 34 / 0.45);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-paper: #15171c;
+    --color-surface: #1f2229;
+    --color-field: #262a33;
+    --color-line: #363b46;
+    --color-linestrong: #747c8b;
+    --color-ink: #f3f4f6;
+    --color-accent: #ff9a55;
+    --color-accent-deep: #ffb27d;
+    --color-lab: #262a33;
+    --color-onlab: #ffffff;
+    --color-action: #ff7a1f;
+    --color-onaction: #1a1c22;
+    --color-white: #1f2229;
+    --color-slate-100: #2b303a;
+    --color-slate-200: #3b4250;
+    --color-slate-300: #5b6475;
+    --color-slate-400: #98a1b1;
+    --color-slate-500: #aab2c0;
+    --color-slate-600: #bcc3cf;
+    --color-slate-700: #d3d8e0;
+    --color-slate-950: #f3f4f6;
+    --color-emerald-50: #12332a; --color-emerald-200: #24604d; --color-emerald-700: #5fd3a5; --color-emerald-800: #86e5bf; --color-emerald-950: #c9f5e2;
+    --color-amber-50: #372a10; --color-amber-200: #6b5220; --color-amber-700: #f0bd58; --color-amber-800: #f6cf7f; --color-amber-900: #fbe0a8;
+    --color-red-50: #3b1d1d; --color-red-200: #74383a; --color-red-700: #ffa09a; --color-red-800: #ffb5b0; --color-red-900: #ffd0cc;
+    --color-sky-50: #14304a; --color-sky-200: #2b577c; --color-sky-800: #9cd3ff;
+    --color-teal-50: #12332a; --color-teal-200: #24604d; --color-teal-800: #86e5bf; --color-teal-900: #a9f0d3;
+  }
 }
 
 @layer base {
   html {
-    color-scheme: light;
+    color-scheme: light dark;
   }
 
   body {
     @apply min-h-screen bg-paper font-sans text-ink antialiased;
-    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
-    background-image:
-      radial-gradient(1100px 560px at 8% -12%, rgb(15 118 110 / 0.11), transparent 62%),
-      radial-gradient(900px 520px at 100% -4%, rgb(2 132 199 / 0.08), transparent 58%);
-    background-attachment: fixed;
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  button {
+    touch-action: manipulation;
   }
 
   ::selection {
-    @apply bg-teal-100 text-teal-950;
+    background: #ff7a1f;
+    color: #1a1c22;
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-accent);
+    outline: 3px solid var(--color-ink);
     outline-offset: 2px;
   }
 
@@ -62,30 +110,79 @@
 
 @layer components {
   .surface-card {
-    @apply rounded-2xl border border-line/80 bg-surface shadow-card;
+    @apply rounded-2xl bg-surface shadow-card;
   }
 
-  .eyebrow {
-    @apply font-mono text-[11px] font-medium uppercase tracking-[0.2em] text-accent;
+  .surface-card,
+  .surface-card > * {
+    min-width: 0;
+  }
+
+  .surface-card li,
+  .surface-card p,
+  .surface-card dd {
+    overflow-wrap: anywhere;
+  }
+
+  .lab {
+    background: var(--color-lab);
+    color: var(--color-onlab);
+    box-shadow: 0 0 0 100vmax var(--color-lab);
+    clip-path: inset(0 -100vmax);
+  }
+
+  .lab :focus-visible {
+    outline-color: var(--color-onlab);
+  }
+
+  .lab-headline {
+    font-size: clamp(2.75rem, 7vw, 5.25rem);
+    font-weight: 850;
+    font-stretch: 122%;
+    letter-spacing: -0.045em;
+    line-height: 0.94;
+    text-wrap: balance;
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-teal-700 to-teal-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition duration-200 hover:from-teal-800 hover:to-teal-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-action px-4 py-2 text-sm font-semibold text-onaction transition duration-200 hover:opacity-85 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-linestrong bg-field px-4 py-2 text-sm font-medium text-ink shadow-sm transition duration-200 hover:border-slate-400 hover:bg-paper/70 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-linestrong bg-field px-4 py-2 text-sm font-semibold text-ink transition duration-200 hover:bg-paper disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-ghost {
-    @apply inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-slate-600 transition duration-200 hover:bg-paper hover:text-ink;
+    @apply inline-flex min-h-11 items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium text-slate-600 transition duration-200 hover:bg-paper hover:text-ink;
   }
 
   .input-field {
-    @apply w-full rounded-xl border border-linestrong bg-field px-3.5 py-2.5 text-sm text-ink shadow-sm transition placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-4 focus:ring-teal-600/10;
+    @apply min-h-11 w-full rounded-xl border border-linestrong bg-field px-3.5 py-2.5 text-sm text-ink transition placeholder:text-slate-500 focus:outline-none focus:ring-4 focus:ring-lab/40;
   }
 
   .chip {
-    @apply inline-flex items-center gap-1.5 rounded-full border border-line bg-paper/70 px-2.5 py-1 text-[11px] font-medium text-slate-600;
+    @apply inline-flex items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1 text-xs font-medium text-slate-700;
   }
+}
+
+.track { width: 100%; height: auto; display: block; }
+.track-floor { fill: rgb(26 28 34 / 0.16); }
+.track-rail { fill: none; stroke: var(--color-onlab); stroke-width: 6; stroke-dasharray: 34 14; }
+.wall { fill: #f5d33c; }
+.wall-stripes { fill: #1a1c22; }
+.car-body { fill: #f7f7f8; }
+.car-glass { fill: #3a4150; }
+.wheel { fill: #1a1c22; }
+.hub { fill: #c9ced6; }
+.marker circle { fill: #f5d33c; stroke: #1a1c22; stroke-width: 4; }
+.marker path { fill: #1a1c22; }
+.gate-post { fill: none; stroke: #1a1c22; stroke-width: 9; }
+.gate-light { fill: #c9281c; stroke: #1a1c22; stroke-width: 6; }
+.track-car { animation: roll-in 1200ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+@keyframes roll-in { from { transform: translateX(-420px); } }
+@media (prefers-color-scheme: dark) {
+  .track-floor { fill: rgb(0 0 0 / 0.35); }
+  .gate-post, .gate-light { stroke: #98a1b1; }
+  .gate-light { fill: #ff5646; }
+  .wheel { stroke: #98a1b1; stroke-width: 3; }
 }

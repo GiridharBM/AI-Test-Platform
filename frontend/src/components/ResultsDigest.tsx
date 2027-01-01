@@ -215,25 +215,25 @@ export function ResultsDigest({ projectId }: ResultsDigestProps) {
               {d.failing_tests.map((ft) => (
                 <li
                   key={`${ft.test_file}:${ft.test_function}`}
-                  className="rounded-md border border-slate-800 bg-slate-950 p-2"
+                  className="rounded-md border border-slate-800 bg-[#1a1c22] p-2"
                 >
-                  <p className="flex items-start gap-2 font-mono text-xs text-slate-200">
+                  <p className="flex items-start gap-2 font-mono text-xs text-[#e5e7eb]">
                     <span className="mt-1 shrink-0">
                       <ProvenanceMark kind="measured" />
                     </span>
                     <span>
-                      {ft.test_function} <span className="text-slate-400">({ft.status})</span>
+                      {ft.test_function} <span className="text-slate-500">({ft.status})</span>
                     </span>
                   </p>
                   {ft.source_file !== '' && (
-                    <p className="mt-0.5 text-xs text-slate-400">
+                    <p className="mt-0.5 text-xs text-slate-500">
                       {ft.source_file}
                       {ft.source_line_start !== null && `:${ft.source_line_start}`}
                       {ft.source_qualified_name !== '' && ` (${ft.source_qualified_name})`}
                     </p>
                   )}
                   {ft.message !== '' && (
-                    <p className="mt-0.5 text-xs text-slate-400">{ft.message}</p>
+                    <p className="mt-0.5 text-xs text-slate-500">{ft.message}</p>
                   )}
                 </li>
               ))}

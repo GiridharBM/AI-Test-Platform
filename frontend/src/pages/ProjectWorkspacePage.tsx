@@ -48,15 +48,16 @@ export function ProjectWorkspacePage() {
 
   return (
     <div className="space-y-6">
-      <nav aria-label="Breadcrumb">
-        <ol className="flex items-center gap-2 text-xs text-slate-500">
+      <div className="lab">
+      <nav aria-label="Breadcrumb" className="pt-4">
+        <ol className="flex items-center gap-2 text-sm">
           <li>
-            <Link to="/" className="rounded px-1 py-0.5 hover:bg-paper hover:text-ink">
+            <Link to="/" className="rounded px-1 py-0.5 underline underline-offset-4">
               Dashboard
             </Link>
           </li>
           <li aria-hidden="true">/</li>
-          <li aria-current="page" className="truncate font-mono text-[11px] text-slate-500">
+          <li aria-current="page" className="truncate">
             Project {projectQuery.data?.name ?? localProject?.name ?? id}
           </li>
         </ol>
@@ -68,6 +69,7 @@ export function ProjectWorkspacePage() {
         loading={projectQuery.isPending}
         pipeline={p !== undefined ? { current_stage: p.current_stage, overall_status: p.overall_status, user_decision_required: p.user_decision_required } : undefined}
       />
+      </div>
 
       {p !== undefined && p.user_decision_required && (
         <section aria-label="Required decision" className="space-y-4">
@@ -103,7 +105,7 @@ export function ProjectWorkspacePage() {
               type="button"
               onClick={() => void pipelineQuery.refetch()}
               disabled={pipelineQuery.isFetching}
-              className="btn-primary mt-3 px-3 py-1.5 text-xs"
+              className="btn-primary mt-3"
             >
               Retry
             </button>
@@ -177,14 +179,14 @@ export function ProjectWorkspacePage() {
                     removeSaved(id)
                     navigate('/')
                   }}
-                  className="btn-primary px-3 py-1.5 text-xs"
+                  className="btn-primary"
                 >
                   Remove saved reference and return to Dashboard
                 </button>
               )}
               <Link
                 to="/"
-                className="btn-primary px-3 py-1.5 text-xs"
+                className="btn-primary"
               >
                 Back to dashboard
               </Link>
@@ -216,7 +218,7 @@ export function ProjectWorkspacePage() {
               </button>
               <Link
                 to="/"
-                className="btn-primary px-3 py-1.5 text-xs"
+                className="btn-primary"
               >
                 Back to dashboard
               </Link>
