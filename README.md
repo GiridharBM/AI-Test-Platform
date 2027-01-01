@@ -6,7 +6,7 @@ human approval before any source repair is applied.
 
 ## Demo
 
-https://github.com/user-attachments/assets/5ca441c4-e6d9-4fc3-93ab-fcbd759669d8
+https://github.com/user-attachments/assets/6c314325-c4e7-456a-8c59-185e2a90feb6
 
 The platform runs 33 tests on a small shop project, finds two pricing bugs, shows a fix for each, and changes the code only after a person approves. Passing tests go from 13 to 19.
 

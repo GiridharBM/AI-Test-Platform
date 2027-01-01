@@ -120,12 +120,12 @@ export function PipelineProgress({
             >
               <span
                 aria-hidden="true"
-                className="flex w-8 shrink-0 items-center gap-2"
+                className="flex w-10 shrink-0 items-center gap-2"
               >
                 <span
                   className={`inline-block h-2.5 w-2.5 rounded-full ${STEP_MARKER_CLASS[state]}`}
                 />
-                <span className="font-mono text-xs text-slate-600">
+                <span className="whitespace-nowrap font-mono text-xs text-slate-600">
                   {String(index + 1).padStart(2, '0')}
                 </span>
               </span>
